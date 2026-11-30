@@ -1,6 +1,7 @@
 mod auth;
 mod db;
 mod oidc;
+mod similarity;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
