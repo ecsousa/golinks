@@ -22,7 +22,7 @@ Instructions and conventions for AI agents working in this repository.
 - `frontend/` — React 18 + `react-router-dom` (`HashRouter`) + Vite + `vite-plugin-singlefile` app that builds to a single self-contained `frontend/dist/index.html`.
 - `Dockerfile` — Multi-stage build (`node:22-slim` → `rust:1-bookworm` → `debian:bookworm-slim`) copying `build.rs`, `db/`, and `frontend/dist/index.html` to `/app/public/index.html`, defaulting to `GOLINKS_DB_ENGINE=sqlite` and `GOLINKS_DB_PATH=/data/golinks.db`.
 - `Dockerfile.release` — Multi-arch release image packaging prebuilt `bin/golinks-${TARGETARCH}` + `public/`, defaulting to `GOLINKS_DB_ENGINE=sqlite` and `GOLINKS_DB_PATH=/data/golinks.db`.
-- `.github/workflows/docker-build.yml` & `release.yml` — CI/CD workflows building `frontend/`, static Linux `musl` binaries via `cross` (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`), Windows/macOS release binaries (`windows-11-arm` for `aarch64-pc-windows-msvc`), GitHub Release assets, and multi-arch `ghcr.io` Docker images.
+- `.github/workflows/docker-build.yml` & `release.yml` — CI/CD workflows building `frontend/`, static Linux `musl` binaries via `cross` (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`), Windows/macOS release binaries (`windows-11-arm` for `aarch64-pc-windows-msvc`), GitHub Release assets, and multi-arch `ghcr.io` Docker images (`docker-build.yml` ignores `README.md`, `AGENTS.md`, `MEMORY.md`, and `docs/**/*.md` on `main` pushes).
 
 ## Critical Architectural Invariants
 
