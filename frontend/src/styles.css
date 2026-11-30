@@ -421,3 +421,62 @@ body {
   background: transparent !important;
   outline: none !important;
 }
+
+
+.suggestions-card {
+  margin-bottom: 1rem;
+}
+
+.suggestions-card h2 {
+  margin: 0 0 0.65rem;
+  font-size: 1.05rem;
+}
+
+.suggestions-query {
+  margin: 0 0 0.75rem;
+}
+
+.suggestions-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.suggestion-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  width: 100%;
+  padding: 0.6rem 0.85rem;
+  text-align: left;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.suggestion-item:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--primary);
+}
+
+.suggestion-item:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
+}
+
+.suggestion-key {
+  font-weight: 600;
+  color: var(--primary);
+  white-space: nowrap;
+}
+
+.suggestion-target {
+  color: var(--muted);
+  font-size: 0.86rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

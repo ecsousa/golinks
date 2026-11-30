@@ -1,6 +1,61 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { deleteLink, saveLink, UnauthorizedError } from '../api.js';
+import { deleteLink, saveLink, suggestLinks, UnauthorizedError } from '../api.js';
+
+const PENDING_QUERY_COOKIE = 'golinks_pending_query';
+
+function clearPendingQueryCookie() {
+  const secureAttr = window.location.protocol === 'https:' ? '; Secure' : '';
+  document.cookie = `${PENDING_QUERY_COOKIE}=; Path=/; Max-Age=0; SameSite=Lax${secureAttr}`;
+}
+
+function decodeBase64UrlUtf8(raw) {
+  const normalized = raw.replace(/-/g, '+').replace(/_/g, '/');
+  const padLen = (4 - (normalized.length % 4)) % 4;
+  const padded = normalized + '='.repeat(padLen);
+  const binary = window.atob(padded);
+  const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
+}
+
+function readAndClearPendingQuery(expectedKey) {
+  const cookiePairs = document.cookie ? document.cookie.split(';') : [];
+  let rawValue = null;
+  for (const pair of cookiePairs) {
+    const idx = pair.indexOf('=');
+    if (idx === -1) continue;
+    const name = pair.slice(0, idx).trim();
+    if (name === PENDING_QUERY_COOKIE) {
+      rawValue = pair.slice(idx + 1).trim();
+      break;
+    }
+  }
+  if (!rawValue) return '';
+
+  clearPendingQueryCookie();
+  try {
+    const parsed = JSON.parse(decodeBase64UrlUtf8(rawValue));
+    if (
+      parsed &&
+      parsed.key === expectedKey &&
+      typeof parsed.rest === 'string' &&
+      parsed.rest.length > 0
+    ) {
+      return parsed.rest;
+    }
+  } catch {
+    // Ignore malformed cookie values
+  }
+  return '';
+}
+
+function safeDecodeQuery(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
 
 function commitTagText(rawText, currentTags) {
   const words = rawText
@@ -37,6 +92,11 @@ export default function EditLink({ links, onDataUpdated, onUnauthorized }) {
   const [tagInput, setTagInput] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [suggestions, setSuggestions] = useState([]);
+  const [pendingRestRaw, setPendingRestRaw] = useState(() =>
+    !isExisting && routeKeyword ? readAndClearPendingQuery(routeKeyword) : ''
+  );
+  const lastConsumedKeyRef = useRef(routeKeyword);
 
   useEffect(() => {
     setKeyInput(routeKeyword);
@@ -45,6 +105,50 @@ export default function EditLink({ links, onDataUpdated, onUnauthorized }) {
     setTagInput('');
     setError('');
   }, [routeKeyword, existingEntry]);
+
+  useEffect(() => {
+    if (lastConsumedKeyRef.current !== routeKeyword) {
+      lastConsumedKeyRef.current = routeKeyword;
+      setPendingRestRaw(
+        !isExisting && routeKeyword ? readAndClearPendingQuery(routeKeyword) : ''
+      );
+    } else if (isExisting || !routeKeyword) {
+      setPendingRestRaw('');
+    }
+  }, [routeKeyword, isExisting]);
+
+  useEffect(() => {
+    if (isExisting || !routeKeyword) {
+      setSuggestions([]);
+      return;
+    }
+    let cancelled = false;
+    suggestLinks(routeKeyword)
+      .then((items) => {
+        if (!cancelled) {
+          setSuggestions(items);
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        if (err instanceof UnauthorizedError) {
+          onUnauthorized(err.oidcEnabled);
+          return;
+        }
+        setSuggestions([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [routeKeyword, isExisting, onUnauthorized]);
+
+  function handleSuggestionClick(suggestedKey) {
+    const encodedKey = encodeURIComponent(suggestedKey);
+    const dest = pendingRestRaw
+      ? `/${encodedKey}%20${pendingRestRaw}`
+      : `/${encodedKey}`;
+    window.location.assign(dest);
+  }
 
   function handleTagInputChange(e) {
     const val = e.target.value;
@@ -135,6 +239,30 @@ export default function EditLink({ links, onDataUpdated, onUnauthorized }) {
 
   return (
     <div className="page-shell">
+      {!isExisting && routeKeyword && suggestions.length > 0 && (
+        <section className="card suggestions-card" aria-label="Did you mean?">
+          <h2>Did you mean?</h2>
+          {pendingRestRaw && (
+            <p className="muted suggestions-query">
+              Redirecting with query: <code>{safeDecodeQuery(pendingRestRaw)}</code>
+            </p>
+          )}
+          <div className="suggestions-list">
+            {suggestions.map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                className="suggestion-item"
+                onClick={() => handleSuggestionClick(item.key)}
+                disabled={busy}
+              >
+                <span className="suggestion-key">{item.key}</span>
+                <span className="suggestion-target">{item.target}</span>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
       <div className="card edit-card">
         <h1>{isExisting ? `Edit "${routeKeyword}"` : 'New Link'}</h1>
         {error && (
