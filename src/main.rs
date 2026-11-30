@@ -156,9 +156,13 @@ fn build_clear_pending_query_cookie(secure: bool) -> HeaderValue {
 
 fn build_pending_query_cookie(key: &str, rest_raw: &str, secure: bool) -> HeaderValue {
     let payload = json!({ "key": key, "rest": rest_raw });
-    let encoded = URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes());
+    let mut encoded = URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes());
     if encoded.len() > MAX_PENDING_QUERY_COOKIE_BYTES {
-        return build_clear_pending_query_cookie(secure);
+        let fallback = json!({ "key": key, "rest": "" });
+        encoded = URL_SAFE_NO_PAD.encode(fallback.to_string().as_bytes());
+        if encoded.len() > MAX_PENDING_QUERY_COOKIE_BYTES {
+            return build_clear_pending_query_cookie(secure);
+        }
     }
     let secure_attr = if secure { "; Secure" } else { "" };
     let cookie = format!(
@@ -631,11 +635,8 @@ async fn handle_redirect(
                 [(header::LOCATION, format!("/#/edit/{encoded_key}"))],
             )
                 .into_response();
-            let pending_cookie = if rest_raw.is_empty() {
-                build_clear_pending_query_cookie(state.secure_cookie)
-            } else {
-                build_pending_query_cookie(link_key.as_ref(), rest_raw, state.secure_cookie)
-            };
+            let pending_cookie =
+                build_pending_query_cookie(link_key.as_ref(), rest_raw, state.secure_cookie);
             let resp = with_set_cookie(resp, refreshed_cookie);
             return with_set_cookie(resp, pending_cookie);
         }
@@ -2425,7 +2426,7 @@ mod tests {
         assert_eq!(payload["key"], json!("gogle"));
         assert_eq!(payload["rest"], json!("c%2B%2B%20docs"));
 
-        // Miss without parameter -> clean /#/edit/gogle + clearing cookie (Max-Age=0)
+        // Miss without parameter -> clean /#/edit/gogle + pending cookie with empty rest
         let resp_no_param = app
             .oneshot(
                 Request::builder()
@@ -2441,16 +2442,28 @@ mod tests {
             resp_no_param.headers().get(header::LOCATION).unwrap(),
             "/#/edit/gogle"
         );
-        let clear_header = resp_no_param
+        let no_param_header = resp_no_param
             .headers()
             .get_all(header::SET_COOKIE)
             .iter()
             .filter_map(|v| v.to_str().ok())
             .find(|c| c.starts_with("golinks_pending_query="))
-            .expect("expected clearing golinks_pending_query Set-Cookie")
+            .expect("expected golinks_pending_query Set-Cookie on parameterless miss")
             .to_string();
-        assert!(clear_header.starts_with("golinks_pending_query=;"));
-        assert!(clear_header.contains("Max-Age=0"));
-        assert!(clear_header.contains("; Secure"));
+        assert!(no_param_header.contains("Max-Age=60"));
+        assert!(no_param_header.contains("; Secure"));
+        let no_param_val = no_param_header
+            .strip_prefix("golinks_pending_query=")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        let no_param_bytes = URL_SAFE_NO_PAD
+            .decode(no_param_val)
+            .expect("valid base64url");
+        let no_param_payload: serde_json::Value =
+            serde_json::from_slice(&no_param_bytes).unwrap();
+        assert_eq!(no_param_payload["key"], json!("gogle"));
+        assert_eq!(no_param_payload["rest"], json!(""));
     }
 }

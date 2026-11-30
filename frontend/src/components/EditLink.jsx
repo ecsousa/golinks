@@ -18,7 +18,7 @@ function decodeBase64UrlUtf8(raw) {
   return new TextDecoder().decode(bytes);
 }
 
-function readPendingQuery(expectedKey) {
+function readMissContextFromCookie(expectedKey) {
   const cookiePairs = document.cookie ? document.cookie.split(';') : [];
   let rawValue = null;
   for (const pair of cookiePairs) {
@@ -30,35 +30,29 @@ function readPendingQuery(expectedKey) {
       break;
     }
   }
-  if (!rawValue) return '';
+  if (!rawValue) return null;
 
   try {
     const parsed = JSON.parse(decodeBase64UrlUtf8(rawValue));
     if (
       parsed &&
       parsed.key === expectedKey &&
-      typeof parsed.rest === 'string' &&
-      parsed.rest.length > 0
+      typeof parsed.rest === 'string'
     ) {
-      return parsed.rest;
+      return { key: expectedKey, rest: parsed.rest };
     }
   } catch {
     // Ignore malformed cookie values
   }
-  return '';
+  return null;
 }
 
-function readPendingQueryFromState(locationState, expectedKey) {
-  const pq = locationState?.pendingQuery;
-  if (
-    pq &&
-    pq.key === expectedKey &&
-    typeof pq.rest === 'string' &&
-    pq.rest.length > 0
-  ) {
-    return pq.rest;
+function readMissContextFromState(locationState, expectedKey) {
+  const ctx = locationState?.missContext;
+  if (ctx && ctx.key === expectedKey && typeof ctx.rest === 'string') {
+    return { key: expectedKey, rest: ctx.rest };
   }
-  return '';
+  return null;
 }
 
 function safeDecodeQuery(raw) {
@@ -106,14 +100,16 @@ export default function EditLink({ links, onDataUpdated, onUnauthorized }) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [suggestions, setSuggestions] = useState([]);
-  const [pendingRestRaw, setPendingRestRaw] = useState(() => {
-    if (isExisting || !routeKeyword) return '';
+  const [missContext, setMissContext] = useState(() => {
+    if (isExisting || !routeKeyword) return null;
     return (
-      readPendingQuery(routeKeyword) ||
-      readPendingQueryFromState(location.state, routeKeyword)
+      readMissContextFromCookie(routeKeyword) ||
+      readMissContextFromState(location.state, routeKeyword)
     );
   });
   const lastConsumedKeyRef = useRef(routeKeyword);
+  const fromMiss = Boolean(missContext);
+  const pendingRestRaw = missContext?.rest || '';
 
   useEffect(() => {
     setKeyInput(routeKeyword);
@@ -124,50 +120,51 @@ export default function EditLink({ links, onDataUpdated, onUnauthorized }) {
   }, [routeKeyword, existingEntry]);
 
   useEffect(() => {
-    let nextRest = pendingRestRaw;
+    let nextCtx = missContext;
     if (lastConsumedKeyRef.current !== routeKeyword) {
       lastConsumedKeyRef.current = routeKeyword;
-      nextRest =
+      nextCtx =
         !isExisting && routeKeyword
-          ? readPendingQuery(routeKeyword) ||
-            readPendingQueryFromState(location.state, routeKeyword)
-          : '';
-      setPendingRestRaw(nextRest);
+          ? readMissContextFromCookie(routeKeyword) ||
+            readMissContextFromState(location.state, routeKeyword)
+          : null;
+      setMissContext(nextCtx);
     } else if (isExisting || !routeKeyword) {
-      nextRest = '';
-      setPendingRestRaw('');
+      nextCtx = null;
+      setMissContext(null);
     }
     clearPendingQueryCookie();
 
-    if (
-      !isExisting &&
-      routeKeyword &&
-      nextRest &&
-      readPendingQueryFromState(location.state, routeKeyword) !== nextRest
-    ) {
-      const baseState =
-        location.state && typeof location.state === 'object'
-          ? location.state
-          : {};
-      navigate(location.pathname, {
-        replace: true,
-        state: {
-          ...baseState,
-          pendingQuery: { key: routeKeyword, rest: nextRest },
-        },
-      });
+    if (!isExisting && routeKeyword && nextCtx) {
+      const existingStateCtx = readMissContextFromState(
+        location.state,
+        routeKeyword
+      );
+      if (!existingStateCtx || existingStateCtx.rest !== nextCtx.rest) {
+        const baseState =
+          location.state && typeof location.state === 'object'
+            ? location.state
+            : {};
+        navigate(location.pathname, {
+          replace: true,
+          state: {
+            ...baseState,
+            missContext: { key: routeKeyword, rest: nextCtx.rest },
+          },
+        });
+      }
     }
   }, [
     routeKeyword,
     isExisting,
-    pendingRestRaw,
+    missContext,
     location.pathname,
     location.state,
     navigate,
   ]);
 
   useEffect(() => {
-    if (isExisting || !routeKeyword) {
+    if (isExisting || !routeKeyword || !fromMiss) {
       setSuggestions([]);
       return;
     }
@@ -189,7 +186,7 @@ export default function EditLink({ links, onDataUpdated, onUnauthorized }) {
     return () => {
       cancelled = true;
     };
-  }, [routeKeyword, isExisting, onUnauthorized]);
+  }, [routeKeyword, isExisting, fromMiss, onUnauthorized]);
 
   function handleSuggestionClick(suggestedKey) {
     const encodedKey = encodeURIComponent(suggestedKey);
@@ -288,7 +285,7 @@ export default function EditLink({ links, onDataUpdated, onUnauthorized }) {
 
   return (
     <div className="page-shell">
-      {!isExisting && routeKeyword && suggestions.length > 0 && (
+      {!isExisting && routeKeyword && fromMiss && suggestions.length > 0 && (
         <section className="card suggestions-card" aria-label="Did you mean?">
           <h2>Did you mean?</h2>
           {pendingRestRaw && (
