@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { deleteLink, saveLink, suggestLinks, UnauthorizedError } from '../api.js';
 
 const PENDING_QUERY_COOKIE = 'golinks_pending_query';
@@ -48,6 +48,19 @@ function readPendingQuery(expectedKey) {
   return '';
 }
 
+function readPendingQueryFromState(locationState, expectedKey) {
+  const pq = locationState?.pendingQuery;
+  if (
+    pq &&
+    pq.key === expectedKey &&
+    typeof pq.rest === 'string' &&
+    pq.rest.length > 0
+  ) {
+    return pq.rest;
+  }
+  return '';
+}
+
 function safeDecodeQuery(raw) {
   try {
     return decodeURIComponent(raw);
@@ -74,6 +87,7 @@ function commitTagText(rawText, currentTags) {
 
 export default function EditLink({ links, onDataUpdated, onUnauthorized }) {
   const { keyword: rawParam } = useParams();
+  const location = useLocation();
   const navigate = useNavigate();
   const tagInputRef = useRef(null);
 
@@ -92,9 +106,13 @@ export default function EditLink({ links, onDataUpdated, onUnauthorized }) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [suggestions, setSuggestions] = useState([]);
-  const [pendingRestRaw, setPendingRestRaw] = useState(() =>
-    !isExisting && routeKeyword ? readPendingQuery(routeKeyword) : ''
-  );
+  const [pendingRestRaw, setPendingRestRaw] = useState(() => {
+    if (isExisting || !routeKeyword) return '';
+    return (
+      readPendingQuery(routeKeyword) ||
+      readPendingQueryFromState(location.state, routeKeyword)
+    );
+  });
   const lastConsumedKeyRef = useRef(routeKeyword);
 
   useEffect(() => {
@@ -106,16 +124,47 @@ export default function EditLink({ links, onDataUpdated, onUnauthorized }) {
   }, [routeKeyword, existingEntry]);
 
   useEffect(() => {
+    let nextRest = pendingRestRaw;
     if (lastConsumedKeyRef.current !== routeKeyword) {
       lastConsumedKeyRef.current = routeKeyword;
-      setPendingRestRaw(
-        !isExisting && routeKeyword ? readPendingQuery(routeKeyword) : ''
-      );
+      nextRest =
+        !isExisting && routeKeyword
+          ? readPendingQuery(routeKeyword) ||
+            readPendingQueryFromState(location.state, routeKeyword)
+          : '';
+      setPendingRestRaw(nextRest);
     } else if (isExisting || !routeKeyword) {
+      nextRest = '';
       setPendingRestRaw('');
     }
     clearPendingQueryCookie();
-  }, [routeKeyword, isExisting]);
+
+    if (
+      !isExisting &&
+      routeKeyword &&
+      nextRest &&
+      readPendingQueryFromState(location.state, routeKeyword) !== nextRest
+    ) {
+      const baseState =
+        location.state && typeof location.state === 'object'
+          ? location.state
+          : {};
+      navigate(location.pathname, {
+        replace: true,
+        state: {
+          ...baseState,
+          pendingQuery: { key: routeKeyword, rest: nextRest },
+        },
+      });
+    }
+  }, [
+    routeKeyword,
+    isExisting,
+    pendingRestRaw,
+    location.pathname,
+    location.state,
+    navigate,
+  ]);
 
   useEffect(() => {
     if (isExisting || !routeKeyword) {
