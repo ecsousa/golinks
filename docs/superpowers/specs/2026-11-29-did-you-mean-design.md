@@ -79,7 +79,7 @@ This feature keeps the existing **New Link** workflow intact while surfacing up 
 ### Frontend (`EditLink` & `api.js`)
 - `api.js` adds `suggestLinks(keyword)` calling `GET /?action=suggestLinks&keyword=<encoded>`.
 - On `EditLink`, when `!isExisting && routeKeyword`:
-  - Reads `golinks_pending_query` from `document.cookie`, verifies the stored key matches `routeKeyword`, saves the pending `rest_raw` (and its decoded display text) in component state, and immediately expires the cookie.
+  - Reads `golinks_pending_query` from `document.cookie` (falling back to the current history entry's `location.state.pendingQuery` when returning via browser Back), verifies the stored key matches `routeKeyword`, saves the pending `rest_raw` (and its decoded display text) in component state, immediately expires the cookie, and persists `{ key, rest }` into `location.state` via `navigate(location.pathname, { replace: true, state })` so the `%s` parameter survives Back/Forward navigation while keeping the URL clean at `/#/edit/<keyword>`.
   - Calls `suggestLinks(routeKeyword)` (handling `UnauthorizedError` via `onUnauthorized`, and silently hiding suggestions on network error so the New Link form remains usable).
   - When `suggestions.length > 0`, renders a **"Did you mean?"** card above the **New Link** card:
     - Shows a subtle subtitle (e.g., `Redirecting with query: "<decoded>"`) only when a pending `%s` parameter exists.
