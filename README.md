@@ -69,24 +69,28 @@ When `GOLINKS_OIDC_ENABLED=true`, unauthenticated requests to `/` or `/<keyword>
    - **Slug:** `golinks`
    - **Provider:** select the `golinks` provider created above
 3. Open the `golinks` provider page and copy the **OpenID Configuration Issuer** URL (typically `https://auth.example.com/application/o/golinks/`).
-4. Configure `golinks` with those values:
+4. Configure `golinks` in `docker-compose.yml` and start it with `docker compose up -d`:
 
-```bash
-docker run -d \
-  --name golinks \
-  -p 8080:8080 \
-  -e GOLINKS_OIDC_ENABLED=true \
-  -e GOLINKS_OIDC_ISSUER_URL=https://auth.example.com/application/o/golinks/ \
-  -e GOLINKS_OIDC_CLIENT_ID=your-client-id \
-  -e GOLINKS_OIDC_CLIENT_SECRET=your-client-secret \
-  -e GOLINKS_OIDC_REDIRECT_URI=https://go.example.com/ \
-  -e GOLINKS_SESSION_TTL_DAYS=30 \
-  -e GOLINKS_DB_ENGINE=postgresql \
-  -e GOLINKS_DB_HOST=db.example.com \
-  -e GOLINKS_DB_NAME=golinks \
-  -e GOLINKS_DB_USERNAME=golinks \
-  -e GOLINKS_DB_PASSWORD=someDbPassword \
-  ghcr.io/<owner>/golinks:latest
+```yaml
+services:
+  golinks:
+    image: ghcr.io/ecsousa/golinks:latest
+    container_name: golinks
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      GOLINKS_OIDC_ENABLED: "true"
+      GOLINKS_OIDC_ISSUER_URL: https://auth.example.com/application/o/golinks/
+      GOLINKS_OIDC_CLIENT_ID: your-client-id
+      GOLINKS_OIDC_CLIENT_SECRET: your-client-secret
+      GOLINKS_OIDC_REDIRECT_URI: https://go.example.com/
+      GOLINKS_SESSION_TTL_DAYS: "30"
+      GOLINKS_DB_ENGINE: postgresql
+      GOLINKS_DB_HOST: db.example.com
+      GOLINKS_DB_NAME: golinks
+      GOLINKS_DB_USERNAME: golinks
+      GOLINKS_DB_PASSWORD: someDbPassword
 ```
 
 ### Generic OIDC Providers
@@ -112,33 +116,48 @@ Any standards-compliant OIDC provider (Keycloak, Authelia, Pocket ID, Okta, Goog
 
 On the first visit, you'll be redirected to `/?next=...` to enter your configured `GOLINKS_USER_SECRET_KEY`, after which the `HttpOnly` cookie is stored and you're redirected straight to your requested link.
 
-## Running with Docker
+## Running with Docker Compose
 
-By default, the Docker image uses SQLite at `/data/golinks.db`. Mount `/data` to persist your database across container restarts:
+By default, the Docker image uses SQLite at `/data/golinks.db`. Mount `/data` in `docker-compose.yml` to persist your database across container restarts:
+
+```yaml
+services:
+  golinks:
+    image: ghcr.io/ecsousa/golinks:latest
+    container_name: golinks
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      GOLINKS_USER_SECRET_KEY: someSuperSecretValue
+    volumes:
+      - ./data:/data
+```
+
+Start the service with:
 
 ```bash
-docker run -d \
-  --name golinks \
-  -p 8080:8080 \
-  -e GOLINKS_USER_SECRET_KEY=someSuperSecretValue \
-  -v /path/to/data:/data \
-  ghcr.io/<owner>/golinks:latest
+docker compose up -d
 ```
 
 To use PostgreSQL instead:
 
-```bash
-docker run -d \
-  --name golinks \
-  -p 8080:8080 \
-  -e GOLINKS_USER_SECRET_KEY=someSuperSecretValue \
-  -e GOLINKS_DB_ENGINE=postgresql \
-  -e GOLINKS_DB_HOST=db.example.com \
-  -e GOLINKS_DB_PORT=5432 \
-  -e GOLINKS_DB_NAME=golinks \
-  -e GOLINKS_DB_USERNAME=golinks \
-  -e GOLINKS_DB_PASSWORD=someDbPassword \
-  ghcr.io/<owner>/golinks:latest
+```yaml
+services:
+  golinks:
+    image: ghcr.io/ecsousa/golinks:latest
+    container_name: golinks
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      GOLINKS_USER_SECRET_KEY: someSuperSecretValue
+      GOLINKS_DB_ENGINE: postgresql
+      GOLINKS_DB_HOST: db.example.com
+      GOLINKS_DB_PORT: "5432"
+      GOLINKS_DB_NAME: golinks
+      GOLINKS_DB_USERNAME: golinks
+      GOLINKS_DB_PASSWORD: someDbPassword
 ```
 
 To build locally:
