@@ -11,7 +11,7 @@ This feature keeps the existing **New Link** workflow intact while surfacing up 
 ### Goals
 - Preserve the existing miss flow: landing on `/#/edit/<keyword>` with the typed keyword prefilled in the **New Link** form.
 - Show a **"Did you mean?"** section on the **New Link** page with at most **3** most similar existing keywords for the authenticated user, catching both **typos** (edit distance / transpositions) and **partial matches** (prefix / substring).
-- Hide the **"Did you mean?"** section completely when no similar keywords exist (or when editing an existing link, or when opening `/#/edit` with no keyword).
+- Hide the **"Did you mean?"** section completely when no similar keywords exist (or when editing an existing link, opening `/#/edit` with no keyword, or navigating manually to `/#/edit/<keyword>`).
 - Clicking a suggestion redirects as if the user had originally matched that keyword, preserving any `%s` substitution parameter.
 - Keep the browser URL clean at `/#/edit/<keyword>` (no query parameters or extra path segments).
 - Offload similarity candidate filtering and ranking to the **database and Rust backend**, avoiding scanning/retrieving all of a user's links from the DB.
@@ -38,7 +38,7 @@ This feature keeps the existing **New Link** workflow intact while surfacing up 
 ## Approaches Considered
 
 ### 1. Carrying the `%s` Parameter Across the 302 Miss
-- **Option 1 — Short-lived client-readable cookie (`golinks_pending_query`) [Selected]:** On a miss in `handle_redirect`, if `rest_raw` is non-empty, set a short-lived cookie (`Path=/; SameSite=Lax; Max-Age=60`, plus `; Secure` when `state.secure_cookie` is true) storing the missed keyword and raw parameter; if `rest_raw` is empty, clear any existing `golinks_pending_query` cookie so stale queries cannot leak. `EditLink` reads the cookie if it matches `routeKeyword`, stores the parameter in React state, and immediately clears the cookie.
+- **Option 1 — Short-lived client-readable cookie (`golinks_pending_query`) [Selected]:** On every miss in `handle_redirect`, set a short-lived cookie (`Path=/; SameSite=Lax; Max-Age=60`, plus `; Secure` when `state.secure_cookie` is true) storing the missed keyword and raw parameter (`rest: ""` when no `%s` parameter was provided). `EditLink` reads the cookie if it matches `routeKeyword`, clears it, and persists `{ key, rest }` into the current history entry's `location.state.missContext` so browser Back preserves both "Did you mean?" and the `%s` parameter while manual `/#/edit/<keyword>` visits stay clean.
   - *Trade-off:* Simplest and keeps `getLinks` decoupled from transient redirect state. Not `HttpOnly` (JS reads it), which is acceptable because it only holds the user's own search text for seconds, never a secret.
 - **Option 2 — `HttpOnly` cookie returned via `getLinks`:** Same cookie, marked `HttpOnly`, read and cleared by `GET /?action=getLinks`.
   - *Trade-off:* Keeps all cookies `HttpOnly`, but couples `getLinks` to transient redirect state.
