@@ -33,6 +33,25 @@ export async function getLinks() {
   };
 }
 
+export async function suggestLinks(keyword) {
+  const resp = await fetch(
+    `/?action=suggestLinks&keyword=${encodeURIComponent(keyword)}`,
+    {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+    }
+  );
+  const data = await parseJsonSafe(resp);
+  if (resp.status === 401) {
+    throw new UnauthorizedError(data.oidcEnabled);
+  }
+  if (!resp.ok) {
+    throw new Error(data.error || `Failed to load suggestions (${resp.status})`);
+  }
+  return Array.isArray(data.suggestions) ? data.suggestions : [];
+}
+
 export async function login(secret) {
   const resp = await fetch('/?action=login', {
     method: 'POST',

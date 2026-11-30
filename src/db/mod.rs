@@ -8,10 +8,11 @@ use std::path::Path;
 use serde::Serialize;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::{PgPool, SqlitePool};
+use sqlx::{PgPool, Postgres, QueryBuilder, Sqlite, SqlitePool};
 
 use crate::auth;
 use crate::db::config::DbConfig;
+use crate::similarity;
 
 /// Database and migration error type.
 #[derive(Debug)]
@@ -75,6 +76,17 @@ fn user_from_row((user_id, user_name, user_secret): (i32, String, String)) -> Us
         user_name,
         user_secret,
     }
+}
+
+fn escape_like_pattern(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 #[derive(Clone)]
@@ -513,6 +525,23 @@ impl Database {
                     .execute(&mut *tx)
                     .await?;
 
+                sqlx::query("DELETE FROM link_grams WHERE link_id = ?")
+                    .bind(link_id)
+                    .execute(&mut *tx)
+                    .await?;
+
+                for gram in similarity::extract_bigrams(key) {
+                    sqlx::query(
+                        "INSERT INTO link_grams (user_id, link_id, gram) VALUES (?, ?, ?) \
+                         ON CONFLICT (link_id, gram) DO NOTHING",
+                    )
+                    .bind(user_id)
+                    .bind(link_id)
+                    .bind(gram)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+
                 for tag_name in tags {
                     sqlx::query(
                         "INSERT INTO tags (user_id, tag_name) VALUES (?, ?) \
@@ -577,6 +606,23 @@ impl Database {
                     .bind(link_id)
                     .execute(&mut *tx)
                     .await?;
+
+                sqlx::query("DELETE FROM link_grams WHERE link_id = $1")
+                    .bind(link_id)
+                    .execute(&mut *tx)
+                    .await?;
+
+                for gram in similarity::extract_bigrams(key) {
+                    sqlx::query(
+                        "INSERT INTO link_grams (user_id, link_id, gram) VALUES ($1, $2, $3) \
+                         ON CONFLICT (link_id, gram) DO NOTHING",
+                    )
+                    .bind(user_id)
+                    .bind(link_id)
+                    .bind(gram)
+                    .execute(&mut *tx)
+                    .await?;
+                }
 
                 for tag_name in tags {
                     sqlx::query(
@@ -681,6 +727,119 @@ impl Database {
         }
 
         Ok(Some(self.list_links(user_id).await?))
+    }
+
+    /// Returns up to `limit` candidate `(link_keyword, link_target)` pairs for `user_id`
+    /// that share bigrams with `query` (or match via escaped `LIKE` for 1-char / 0-overlap 2-char queries).
+    pub async fn find_similar_link_candidates(
+        &self,
+        user_id: i32,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>, DbError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let grams = similarity::extract_bigrams(trimmed);
+
+        if !grams.is_empty() {
+            let rows = match &self.backend {
+                Backend::Sqlite(pool) => {
+                    let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+                        "SELECT l.link_keyword, l.link_target \
+                         FROM link_grams g \
+                         INNER JOIN links l ON l.link_id = g.link_id \
+                         WHERE g.user_id = ",
+                    );
+                    qb.push_bind(user_id);
+                    qb.push(" AND g.gram IN (");
+                    let mut separated = qb.separated(", ");
+                    for gram in &grams {
+                        separated.push_bind(gram);
+                    }
+                    separated.push_unseparated(
+                        ") GROUP BY l.link_id, l.link_keyword, l.link_target \
+                         ORDER BY COUNT(*) DESC, l.link_keyword ASC LIMIT ",
+                    );
+                    qb.push_bind(limit_i64);
+                    qb.build_query_as::<(String, String)>()
+                        .fetch_all(pool)
+                        .await?
+                }
+                Backend::Postgres(pool) => {
+                    let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
+                        "SELECT l.link_keyword, l.link_target \
+                         FROM link_grams g \
+                         INNER JOIN links l ON l.link_id = g.link_id \
+                         WHERE g.user_id = ",
+                    );
+                    qb.push_bind(user_id);
+                    qb.push(" AND g.gram IN (");
+                    let mut separated = qb.separated(", ");
+                    for gram in &grams {
+                        separated.push_bind(gram);
+                    }
+                    separated.push_unseparated(
+                        ") GROUP BY l.link_id, l.link_keyword, l.link_target \
+                         ORDER BY COUNT(*) DESC, l.link_keyword ASC LIMIT ",
+                    );
+                    qb.push_bind(limit_i64);
+                    qb.build_query_as::<(String, String)>()
+                        .fetch_all(pool)
+                        .await?
+                }
+            };
+
+            if !rows.is_empty() || trimmed.chars().count() > 2 {
+                return Ok(rows);
+            }
+        }
+
+        let fallback_fragment = if trimmed.chars().count() == 2 {
+            trimmed
+                .to_lowercase()
+                .chars()
+                .next()
+                .map(|c| c.to_string())
+                .unwrap_or_default()
+        } else {
+            trimmed.to_lowercase()
+        };
+
+        let escaped = escape_like_pattern(&fallback_fragment);
+        let pattern = format!("%{escaped}%");
+
+        let rows = match &self.backend {
+            Backend::Sqlite(pool) => {
+                sqlx::query_as::<_, (String, String)>(
+                    "SELECT link_keyword, link_target FROM links \
+                     WHERE user_id = ? AND LOWER(link_keyword) LIKE ? ESCAPE '\\' \
+                     ORDER BY link_keyword ASC LIMIT ?",
+                )
+                .bind(user_id)
+                .bind(&pattern)
+                .bind(limit_i64)
+                .fetch_all(pool)
+                .await?
+            }
+            Backend::Postgres(pool) => {
+                sqlx::query_as::<_, (String, String)>(
+                    "SELECT link_keyword, link_target FROM links \
+                     WHERE user_id = $1 AND LOWER(link_keyword) LIKE $2 ESCAPE '\\' \
+                     ORDER BY link_keyword ASC LIMIT $3",
+                )
+                .bind(user_id)
+                .bind(&pattern)
+                .bind(limit_i64)
+                .fetch_all(pool)
+                .await?
+            }
+        };
+
+        Ok(rows)
     }
 
     #[cfg(test)]
@@ -1184,6 +1343,191 @@ mod tests {
                 .expect("bob docs still present"),
             Some("https://bob.example.com/docs".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn save_link_maintains_link_grams_on_create_rename_and_delete() {
+        let db = setup_memory_db().await;
+        let user = db
+            .sync_user("alice", &derive_auth_token("alice-secret"))
+            .await
+            .expect("sync alice");
+
+        db.save_link(
+            user.user_id,
+            None,
+            "google",
+            "https://example.com/google",
+            &[],
+        )
+        .await
+        .expect("save google");
+
+        let candidates = db
+            .find_similar_link_candidates(user.user_id, "gogle", 25)
+            .await
+            .expect("find gogle candidates");
+        assert!(candidates.iter().any(|(k, _)| k == "google"));
+
+        // Rename google -> search; old bigrams must be replaced.
+        db.save_link(
+            user.user_id,
+            Some("google"),
+            "search",
+            "https://example.com/search",
+            &[],
+        )
+        .await
+        .expect("rename google to search");
+
+        let old_candidates = db
+            .find_similar_link_candidates(user.user_id, "gogle", 25)
+            .await
+            .expect("find gogle after rename");
+        assert!(!old_candidates.iter().any(|(k, _)| k == "google"));
+
+        let new_candidates = db
+            .find_similar_link_candidates(user.user_id, "serch", 25)
+            .await
+            .expect("find serch after rename");
+        assert!(new_candidates.iter().any(|(k, _)| k == "search"));
+
+        // Delete search; ON DELETE CASCADE must clear link_grams.
+        db.delete_link(user.user_id, "search")
+            .await
+            .expect("delete search");
+        let after_delete = db
+            .find_similar_link_candidates(user.user_id, "serch", 25)
+            .await
+            .expect("find serch after delete");
+        assert!(after_delete.is_empty());
+    }
+
+    #[tokio::test]
+    async fn find_similar_link_candidates_isolates_users_and_escapes_like_wildcards() {
+        let db = setup_memory_db().await;
+        let alice = db
+            .sync_user("alice", &derive_auth_token("alice-secret"))
+            .await
+            .expect("sync alice");
+        let bob = db
+            .sync_user("bob", &derive_auth_token("bob-secret"))
+            .await
+            .expect("sync bob");
+
+        db.save_link(
+            alice.user_id,
+            None,
+            "google",
+            "https://alice.example.com/google",
+            &[],
+        )
+        .await
+        .expect("save alice google");
+        db.save_link(
+            bob.user_id,
+            None,
+            "notes",
+            "https://bob.example.com/notes",
+            &[],
+        )
+        .await
+        .expect("save bob notes");
+
+        // Multi-user isolation
+        let bob_for_gogle = db
+            .find_similar_link_candidates(bob.user_id, "gogle", 25)
+            .await
+            .expect("bob gogle");
+        assert!(bob_for_gogle.is_empty());
+
+        // Escaped SQL LIKE wildcards on 1-char queries must not match unrelated links
+        let pct = db
+            .find_similar_link_candidates(alice.user_id, "%", 25)
+            .await
+            .expect("alice %");
+        assert!(pct.is_empty());
+        let underscore = db
+            .find_similar_link_candidates(alice.user_id, "_", 25)
+            .await
+            .expect("alice _");
+        assert!(underscore.is_empty());
+
+        // 1-char query matches via escaped LIKE fallback
+        let single_char = db
+            .find_similar_link_candidates(alice.user_id, "g", 25)
+            .await
+            .expect("alice g");
+        assert!(single_char.iter().any(|(k, _)| k == "google"));
+    }
+
+    #[tokio::test]
+    async fn migration_v0000004_backfills_link_grams_for_existing_links() {
+        let db = Database::connect(&DbConfig::Sqlite {
+            path: ":memory:".to_string(),
+        })
+        .await
+        .expect("connect sqlite");
+        let pool = db.sqlite_pool();
+
+        sqlx::raw_sql(
+            "CREATE TABLE schema_migration (
+                version CHAR(8) PRIMARY KEY,
+                installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                execution_time_ms INTEGER,
+                success BOOLEAN NOT NULL DEFAULT 1
+            );
+            CREATE TABLE users (
+                user_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_name VARCHAR(255) NOT NULL UNIQUE,
+                user_secret VARCHAR(64) NOT NULL,
+                created_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE links (
+                link_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                link_keyword VARCHAR(32) NOT NULL,
+                link_target VARCHAR(512) NOT NULL,
+                created_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                CONSTRAINT uq_links_user_keyword UNIQUE (user_id, link_keyword)
+            );
+            CREATE TABLE tags (
+                tag_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                tag_name VARCHAR(32) NOT NULL,
+                created_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                CONSTRAINT uq_tags_user_name UNIQUE (user_id, tag_name)
+            );
+            CREATE TABLE link_tags (
+                link_id INTEGER NOT NULL REFERENCES links(link_id) ON DELETE CASCADE,
+                tag_id INTEGER NOT NULL REFERENCES tags(tag_id) ON DELETE CASCADE,
+                PRIMARY KEY (link_id, tag_id)
+            );
+            INSERT INTO schema_migration (version, execution_time_ms, success) VALUES ('v0000003', 0, 1);
+            INSERT INTO users (user_name, user_secret) VALUES ('alice', 'secret');
+            INSERT INTO links (user_id, link_keyword, link_target) VALUES (1, 'Google', 'https://example.com/google');
+            INSERT INTO links (user_id, link_keyword, link_target) VALUES (1, 'docs', 'https://example.com/docs');
+            INSERT INTO links (user_id, link_keyword, link_target) VALUES (1, 'a', 'https://example.com/a');",
+        )
+        .execute(pool)
+        .await
+        .expect("seed v0000003 db");
+
+        db.run_migrations().await.expect("upgrade to v0000004");
+
+        let gogle = db
+            .find_similar_link_candidates(1, "gogle", 25)
+            .await
+            .expect("gogle after backfill");
+        assert!(gogle.iter().any(|(k, _)| k == "Google"));
+
+        let doc = db
+            .find_similar_link_candidates(1, "doc", 25)
+            .await
+            .expect("doc after backfill");
+        assert!(doc.iter().any(|(k, _)| k == "docs"));
     }
 
     #[tokio::test]
