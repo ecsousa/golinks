@@ -40,3 +40,12 @@ CREATE TABLE IF NOT EXISTS golinks.link_tags (
 );
 
 CREATE INDEX IF NOT EXISTS idx_link_tags_tag_id ON golinks.link_tags(tag_id);
+
+CREATE TABLE IF NOT EXISTS golinks.link_grams (
+    user_id INTEGER NOT NULL REFERENCES golinks.users(user_id) ON DELETE CASCADE,
+    link_id INTEGER NOT NULL REFERENCES golinks.links(link_id) ON DELETE CASCADE,
+    gram VARCHAR(2) NOT NULL,
+    PRIMARY KEY (link_id, gram)
+);
+
+CREATE INDEX IF NOT EXISTS idx_link_grams_user_gram ON golinks.link_grams(user_id, gram);
