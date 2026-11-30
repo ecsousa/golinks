@@ -18,7 +18,7 @@ function decodeBase64UrlUtf8(raw) {
   return new TextDecoder().decode(bytes);
 }
 
-function readAndClearPendingQuery(expectedKey) {
+function readPendingQuery(expectedKey) {
   const cookiePairs = document.cookie ? document.cookie.split(';') : [];
   let rawValue = null;
   for (const pair of cookiePairs) {
@@ -32,7 +32,6 @@ function readAndClearPendingQuery(expectedKey) {
   }
   if (!rawValue) return '';
 
-  clearPendingQueryCookie();
   try {
     const parsed = JSON.parse(decodeBase64UrlUtf8(rawValue));
     if (
@@ -94,7 +93,7 @@ export default function EditLink({ links, onDataUpdated, onUnauthorized }) {
   const [busy, setBusy] = useState(false);
   const [suggestions, setSuggestions] = useState([]);
   const [pendingRestRaw, setPendingRestRaw] = useState(() =>
-    !isExisting && routeKeyword ? readAndClearPendingQuery(routeKeyword) : ''
+    !isExisting && routeKeyword ? readPendingQuery(routeKeyword) : ''
   );
   const lastConsumedKeyRef = useRef(routeKeyword);
 
@@ -110,11 +109,12 @@ export default function EditLink({ links, onDataUpdated, onUnauthorized }) {
     if (lastConsumedKeyRef.current !== routeKeyword) {
       lastConsumedKeyRef.current = routeKeyword;
       setPendingRestRaw(
-        !isExisting && routeKeyword ? readAndClearPendingQuery(routeKeyword) : ''
+        !isExisting && routeKeyword ? readPendingQuery(routeKeyword) : ''
       );
     } else if (isExisting || !routeKeyword) {
       setPendingRestRaw('');
     }
+    clearPendingQueryCookie();
   }, [routeKeyword, isExisting]);
 
   useEffect(() => {

@@ -71,13 +71,14 @@ pub fn damerau_levenshtein(a: &str, b: &str) -> usize {
 }
 
 /// Scores and ranks candidate `(key, target)` pairs against `query`, returning at most `limit`
-/// similar links above threshold (excluding exact case-insensitive matches).
+/// similar links above threshold (excluding exact case-sensitive matches).
 pub fn rank_suggestions(
     query: &str,
     candidates: Vec<(String, String)>,
     limit: usize,
 ) -> Vec<SuggestedLink> {
-    let q = query.trim().to_lowercase();
+    let trimmed = query.trim();
+    let q = trimmed.to_lowercase();
     if q.is_empty() || limit == 0 {
         return Vec::new();
     }
@@ -85,10 +86,10 @@ pub fn rank_suggestions(
 
     let mut scored: Vec<(f64, usize, SuggestedLink)> = Vec::new();
     for (key, target) in candidates {
-        let cand = key.to_lowercase();
-        if cand == q {
+        if key == trimmed {
             continue;
         }
+        let cand = key.to_lowercase();
         let cand_len = cand.chars().count();
         let max_len = q_len.max(cand_len);
         let min_len = q_len.min(cand_len);
@@ -177,8 +178,10 @@ mod tests {
         assert_eq!(partial[0].key, "docs");
         assert!(partial.iter().all(|s| s.key.contains("doc")));
 
-        // Exact match excluded (case-insensitive)
-        let exact = rank_suggestions("GOOGLE", candidates.clone(), 3);
+        // Case-variant miss suggests the existing link, while exact match is excluded
+        let wrong_case = rank_suggestions("GOOGLE", candidates.clone(), 3);
+        assert_eq!(wrong_case.first().map(|s| s.key.as_str()), Some("google"));
+        let exact = rank_suggestions("google", candidates.clone(), 3);
         assert!(!exact.iter().any(|s| s.key == "google"));
 
         // Completely unrelated query returns empty
