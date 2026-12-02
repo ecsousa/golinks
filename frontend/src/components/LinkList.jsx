@@ -1,51 +1,31 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { INITIAL_FILTER_STATE, hasMixedTagging } from '../filterState.js';
 
 function encodeLinkPath(key) {
   return key.split('/').map(encodeURIComponent).join('/');
 }
 
-export default function LinkList({ links, tags = [] }) {
+export default function LinkList({
+  links,
+  tags = [],
+  filters = INITIAL_FILTER_STATE,
+  onFiltersChange,
+}) {
   const navigate = useNavigate();
-  const [query, setQuery] = useState('');
-  const [selectedTags, setSelectedTags] = useState([]);
-  const [uncategorizedSelected, setUncategorizedSelected] = useState(false);
+  const { query, selectedTags, uncategorizedSelected } = filters;
   const [promptLink, setPromptLink] = useState(null); // { key, target } | null
   const [paramValue, setParamValue] = useState('');
 
-  const showUncategorized = useMemo(() => {
-    let hasTagged = false;
-    let hasUntagged = false;
-    for (const entry of Object.values(links)) {
-      if (Array.isArray(entry?.tags) && entry.tags.length > 0) {
-        hasTagged = true;
-      } else {
-        hasUntagged = true;
-      }
-      if (hasTagged && hasUntagged) {
-        return true;
-      }
-    }
-    return false;
-  }, [links]);
-
-  useEffect(() => {
-    setSelectedTags((prev) => {
-      const next = prev.filter((tag) => tags.includes(tag));
-      return next.length === prev.length ? prev : next;
-    });
-  }, [tags]);
-
-  useEffect(() => {
-    if (!showUncategorized && uncategorizedSelected) {
-      setUncategorizedSelected(false);
-    }
-  }, [showUncategorized, uncategorizedSelected]);
+  const showUncategorized = useMemo(() => hasMixedTagging(links), [links]);
 
   function toggleTag(tag) {
-    setSelectedTags((prev) =>
-      prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]
-    );
+    onFiltersChange?.((prev) => ({
+      ...prev,
+      selectedTags: prev.selectedTags.includes(tag)
+        ? prev.selectedTags.filter((t) => t !== tag)
+        : [...prev.selectedTags, tag],
+    }));
   }
 
   const entries = useMemo(() => {
@@ -121,7 +101,10 @@ export default function LinkList({ links, tags = [] }) {
           type="search"
           placeholder="Filter links by keyword or target…"
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => {
+            const value = e.target.value;
+            onFiltersChange?.((prev) => ({ ...prev, query: value }));
+          }}
           aria-label="Filter links"
         />
       </div>
@@ -151,7 +134,12 @@ export default function LinkList({ links, tags = [] }) {
                   : 'tag-pill tag-pill-pseudo'
               }
               aria-pressed={uncategorizedSelected}
-              onClick={() => setUncategorizedSelected((prev) => !prev)}
+              onClick={() =>
+                onFiltersChange?.((prev) => ({
+                  ...prev,
+                  uncategorizedSelected: !prev.uncategorizedSelected,
+                }))
+              }
             >
               uncategorized
             </button>
