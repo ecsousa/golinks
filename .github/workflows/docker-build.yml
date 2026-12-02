@@ -9,6 +9,8 @@ on:
       - 'AGENTS.md'
       - 'MEMORY.md'
       - 'docs/**/*.md'
+      - '.gitignore'
+      - '.github/workflows/**'
   workflow_dispatch:
 
 env:
