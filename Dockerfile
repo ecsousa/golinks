@@ -1,11 +1,11 @@
-FROM node:22-slim AS frontend-builder
+FROM node:24-slim AS frontend-builder
 WORKDIR /app/frontend
 COPY frontend/package*.json ./
 RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
-FROM rust:1-bookworm AS backend-builder
+FROM rust:1-trixie AS backend-builder
 WORKDIR /app
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY assets ./assets
@@ -13,7 +13,7 @@ COPY db ./db
 COPY src ./src
 RUN cargo build --release
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=backend-builder /app/target/release/golinks /app/golinks

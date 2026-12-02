@@ -22,12 +22,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
@@ -38,7 +38,7 @@ jobs:
           npm run build
 
       - name: Upload frontend bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: frontend-dist
           path: frontend/dist/
@@ -54,7 +54,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -75,7 +75,7 @@ jobs:
         run: mv target/${{ matrix.target }}/release/golinks ${{ matrix.name }}
 
       - name: Upload Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
           path: ${{ matrix.name }}
@@ -89,22 +89,22 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download frontend bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: frontend-dist
           path: public
 
       - name: Download Linux x64 binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: golinks-linux-x64
           path: bin-dl/x64
 
       - name: Download Linux arm64 binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: golinks-linux-arm64
           path: bin-dl/arm64
@@ -117,13 +117,55 @@ jobs:
           chmod +x bin/golinks-amd64 bin/golinks-arm64
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
+
+      - name: Smoke test Docker images (amd64 & arm64)
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            echo "=== Smoke testing linux/${arch} ==="
+            docker buildx build \
+              --file Dockerfile.release \
+              --platform "linux/${arch}" \
+              --load \
+              -t "golinks-smoke:${arch}" \
+              .
+            cid=$(docker run -d \
+              --platform "linux/${arch}" \
+              -p 18080:8080 \
+              -e GOLINKS_USER_SECRET_KEY=smoke-test \
+              -e GOLINKS_DB_PATH=/tmp/golinks.db \
+              -e GOLINKS_SECURE_COOKIE=false \
+              "golinks-smoke:${arch}")
+            ok=0
+            for _ in $(seq 1 30); do
+              if curl -fsS http://127.0.0.1:18080/ >/dev/null 2>&1; then
+                ok=1
+                break
+              fi
+              if [ "$(docker inspect -f '{{.State.Running}}' "${cid}")" != "true" ]; then
+                echo "Container exited prematurely for linux/${arch}:"
+                docker logs "${cid}" || true
+                docker rm -f "${cid}" >/dev/null 2>&1 || true
+                exit 1
+              fi
+              sleep 0.5
+            done
+            if [ "${ok}" -ne 1 ]; then
+              echo "Timed out waiting for linux/${arch} container to respond:"
+              docker logs "${cid}" || true
+              docker rm -f "${cid}" >/dev/null 2>&1 || true
+              exit 1
+            fi
+            docker rm -f "${cid}" >/dev/null 2>&1 || true
+            echo "linux/${arch} started and served HTTP 200 OK"
+          done
 
       - name: Log in to the Container registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -131,7 +173,7 @@ jobs:
 
       - name: Extract metadata (tags, labels) for Docker
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
@@ -140,7 +182,7 @@ jobs:
             type=sha,format=long
 
       - name: Build and push Docker image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile.release
