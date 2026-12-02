@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { HashRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { getLinks, UnauthorizedError } from './api.js';
+import { INITIAL_FILTER_STATE, reconcileFilters } from './filterState.js';
 import LoginPage from './components/LoginPage.jsx';
 import LinkList from './components/LinkList.jsx';
 import EditLink from './components/EditLink.jsx';
@@ -26,11 +27,15 @@ export default function App() {
   const [status, setStatus] = useState('loading'); // 'loading' | 'unauthenticated' | 'authenticated' | 'error'
   const [links, setLinks] = useState({});
   const [tags, setTags] = useState([]);
+  const [filters, setFilters] = useState(INITIAL_FILTER_STATE);
   const [loadError, setLoadError] = useState('');
 
   const handleDataUpdated = useCallback((data) => {
-    setLinks(data.links || {});
-    setTags(Array.isArray(data.tags) ? data.tags : []);
+    const nextLinks = data.links || {};
+    const nextTags = Array.isArray(data.tags) ? data.tags : [];
+    setLinks(nextLinks);
+    setTags(nextTags);
+    setFilters((prev) => reconcileFilters(prev, nextLinks, nextTags));
   }, []);
 
   const refreshLinks = useCallback(async () => {
@@ -45,6 +50,7 @@ export default function App() {
           window.location.replace('/');
           return;
         }
+        setFilters(INITIAL_FILTER_STATE);
         setStatus('unauthenticated');
       } else {
         setLoadError(err.message || 'Failed to load links.');
@@ -72,6 +78,7 @@ export default function App() {
       window.location.replace('/');
       return;
     }
+    setFilters(INITIAL_FILTER_STATE);
     setStatus('unauthenticated');
   }, []);
 
@@ -104,7 +111,17 @@ export default function App() {
   return (
     <HashRouter>
       <Routes>
-        <Route path="/" element={<LinkList links={links} tags={tags} />} />
+        <Route
+          path="/"
+          element={
+            <LinkList
+              links={links}
+              tags={tags}
+              filters={filters}
+              onFiltersChange={setFilters}
+            />
+          }
+        />
         <Route
           path="/edit"
           element={
