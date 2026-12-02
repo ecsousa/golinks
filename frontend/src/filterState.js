@@ -1,0 +1,43 @@
+export const INITIAL_FILTER_STATE = {
+  query: '',
+  selectedTags: [],
+  uncategorizedSelected: false,
+};
+
+export function hasMixedTagging(links) {
+  let hasTagged = false;
+  let hasUntagged = false;
+  for (const entry of Object.values(links || {})) {
+    if (Array.isArray(entry?.tags) && entry.tags.length > 0) {
+      hasTagged = true;
+    } else {
+      hasUntagged = true;
+    }
+    if (hasTagged && hasUntagged) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function reconcileFilters(filters, links, tags) {
+  const availableTags = Array.isArray(tags) ? tags : [];
+  const nextSelectedTags = filters.selectedTags.filter((tag) =>
+    availableTags.includes(tag)
+  );
+  const nextUncategorized =
+    filters.uncategorizedSelected && hasMixedTagging(links);
+
+  if (
+    nextSelectedTags.length === filters.selectedTags.length &&
+    nextUncategorized === filters.uncategorizedSelected
+  ) {
+    return filters;
+  }
+
+  return {
+    ...filters,
+    selectedTags: nextSelectedTags,
+    uncategorizedSelected: nextUncategorized,
+  };
+}
