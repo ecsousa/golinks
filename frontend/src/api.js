@@ -105,3 +105,42 @@ export async function deleteLink(key) {
     tags: Array.isArray(data.tags) ? data.tags : [],
   };
 }
+
+export async function getConfig() {
+  const resp = await fetch('/?action=getConfig', {
+    method: 'GET',
+    credentials: 'same-origin',
+    headers: { Accept: 'application/json' },
+  });
+  const data = await parseJsonSafe(resp);
+  if (resp.status === 401) {
+    throw new UnauthorizedError(data.oidcEnabled);
+  }
+  if (!resp.ok) {
+    throw new Error(data.error || `Failed to load settings (${resp.status})`);
+  }
+  return {
+    fallbackSearchUrl:
+      typeof data.fallbackSearchUrl === 'string' ? data.fallbackSearchUrl : '',
+  };
+}
+
+export async function saveConfig({ fallbackSearchUrl }) {
+  const resp = await fetch('/?action=saveConfig', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fallbackSearchUrl }),
+  });
+  const data = await parseJsonSafe(resp);
+  if (resp.status === 401) {
+    throw new UnauthorizedError(data.oidcEnabled);
+  }
+  if (!resp.ok) {
+    throw new Error(data.error || `Failed to save settings (${resp.status})`);
+  }
+  return {
+    fallbackSearchUrl:
+      typeof data.fallbackSearchUrl === 'string' ? data.fallbackSearchUrl : '',
+  };
+}

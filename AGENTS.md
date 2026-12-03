@@ -10,10 +10,10 @@ Instructions and conventions for AI agents working in this repository.
 
 - `Cargo.toml` / `Cargo.lock` — Rust binary crate (`edition = "2024"`, `sqlx` with `sqlite`, `postgres`, and `tls-rustls-ring-webpki`; `openidconnect` + `reqwest` with `rustls-tls` and no OpenSSL).
 - `build.rs` — Build script scanning `db/sqlite/` and `db/postgres/` (`full_schema.sql` + `migration_vXXXXXXX.sql` with matching versions across engines) and generating `$OUT_DIR/embedded_db.rs`.
-- `db/sqlite/` & `db/postgres/` — Full database schemas (`schema_migration`, `users`, `links`, `tags`, `link_tags`, `link_grams`; `users.user_name VARCHAR(255)`) and incremental migrations (`migration_v0000002.sql`, `migration_v0000003.sql`, `migration_v0000004.sql`) embedded at compile time; PostgreSQL tables live in the `golinks` schema.
-- `src/main.rs` — Axum router, `/` UI & `?action=...` JSON APIs (`getLinks`, `suggestLinks`, `login`, `saveLink`, `deleteLink`), OIDC redirect/callback handling on `/`, sliding-window JWT authentication, redirect/URL-encoding logic (plus short-lived `golinks_pending_query` cookie on misses), `/favicon.ico` handler, security-header middleware, and integration tests.
+- `db/sqlite/` & `db/postgres/` — Full database schemas (`schema_migration`, `users`, `links`, `tags`, `link_tags`, `link_grams`, `user_config`; `users.user_name VARCHAR(255)`) and incremental migrations (`migration_v0000002.sql`, `migration_v0000003.sql`, `migration_v0000004.sql`, `migration_v0000005.sql`) embedded at compile time; PostgreSQL tables live in the `golinks` schema.
+- `src/main.rs` — Axum router, `/` UI & `?action=...` JSON APIs (`getLinks`, `suggestLinks`, `getConfig`, `login`, `saveLink`, `deleteLink`, `saveConfig`), OIDC redirect/callback handling on `/`, sliding-window JWT authentication, redirect/URL-encoding logic (plus per-user fallback search URL on misses, or short-lived `golinks_pending_query` cookie when unset), `/favicon.ico` handler, security-header middleware, and integration tests.
 - `src/similarity.rs` — Bigram extraction (`extract_bigrams`), Damerau-Levenshtein distance (`damerau_levenshtein`), and typo/partial-match candidate ranking (`rank_suggestions`) for "Did you mean?" suggestions.
-- `src/db/mod.rs` — `Database` connection pool wrapper (`SqlitePool` / `PgPool`), `sync_user`, `get_or_create_user`, user lookup, `user_id`-scoped link CRUD queries (maintaining `link_grams`), and DB-indexed candidate lookup (`find_similar_link_candidates`).
+- `src/db/mod.rs` — `Database` connection pool wrapper (`SqlitePool` / `PgPool`), `sync_user`, `get_or_create_user`, user lookup, `user_id`-scoped link CRUD queries (maintaining `link_grams`), per-user config (`get_user_config`, `save_user_config`), and DB-indexed candidate lookup (`find_similar_link_candidates`).
 - `src/db/config.rs` — Environment variable parsing (`AppConfig`, `AuthConfig`, `OidcConfig`, `DbConfig`, `DbEngine`).
 - `src/db/migrations.rs` — Embedded schema bootstrap and incremental migration runner (`schema_migration` tracking, PostgreSQL advisory lock `pg_advisory_lock`).
 - `src/auth.rs` — `HMAC-SHA256` secret derivation (`derive_auth_token`), random user secret generation (`generate_random_user_secret`), HS256 JWT signing/parsing/verification, constant-time comparison (`subtle::ConstantTimeEq`), cookie extraction, and `Set-Cookie` builder.
@@ -31,8 +31,8 @@ Do **not** break these invariants without explicit user approval:
 1. **No Path Collisions with Link Keywords:**
    - Top-level paths (`/<keyword>`) belong exclusively to go-links.
    - The React UI is served **only** at `GET /` as a single-file HTML bundle (`vite-plugin-singlefile`) so no `/assets/*` or `/bundle.js` paths are needed.
-   - Client-side routing **must** use `HashRouter` (`/#/`, `/#/edit`, `/#/edit/:keyword`).
-   - All backend API endpoints live on `/` differentiated by `?action=...` (`getLinks`, `suggestLinks`, `login`, `saveLink`, `deleteLink`), and OIDC callbacks also land on `GET /` (`?code=...&state=...` or `?error=...`).
+   - Client-side routing **must** use `HashRouter` (`/#/`, `/#/edit`, `/#/edit/:keyword`, `/#/settings`).
+   - All backend API endpoints live on `/` differentiated by `?action=...` (`getLinks`, `suggestLinks`, `getConfig`, `login`, `saveLink`, `deleteLink`, `saveConfig`), and OIDC callbacks also land on `GET /` (`?code=...&state=...` or `?error=...`).
    - Only `/favicon.ico` is a reserved non-root path.
 2. **Authentication & Security:**
    - Never put secrets in URLs. Both single-user and OIDC modes use an `HttpOnly; SameSite=Lax; Path=/` cookie named `golinks_auth` (plus `; Secure` unless `GOLINKS_SECURE_COOKIE=false`) holding a compact HS256 JWT (`sub`, `iat`, `exp`) signed with `users.user_secret`, with a sliding-window expiry controlled by `GOLINKS_SESSION_TTL_DAYS` (default `30` days) refreshed on every valid request.
@@ -47,7 +47,7 @@ Do **not** break these invariants without explicit user approval:
    - `GOLINKS_DB_ENGINE` selects `sqlite` (default; uses `GOLINKS_DB_PATH`, defaulting to `./golinks.db` locally and `/data/golinks.db` in Docker) or `postgresql` (requires `GOLINKS_DB_HOST`, `GOLINKS_DB_NAME`, `GOLINKS_DB_USERNAME`, `GOLINKS_DB_PASSWORD`; `GOLINKS_DB_PORT` defaults to `5432`).
    - Keep all database DDL and incremental migrations in `db/sqlite/` and `db/postgres/` (`full_schema.sql` plus matching `migration_vXXXXXXX.sql` files across both engines); `build.rs` embeds them at compile time and fails the build on version mismatch.
    - PostgreSQL objects reside in the `golinks` schema (connections set `search_path=golinks`), while SQLite uses the default `main` schema.
-   - All link, tag, and bigram queries and mutations (`list_links`, `get_link_target`, `find_similar_link_candidates`, `save_link`, `delete_link`) must remain scoped by `user_id` to preserve multi-user data isolation; unused tags are automatically pruned for `user_id` and `link_grams` are synced inside `save_link` transactions (`ON DELETE CASCADE` cleans up grams on delete).
+   - All link, tag, bigram, and config queries and mutations (`list_links`, `get_link_target`, `find_similar_link_candidates`, `save_link`, `delete_link`, `get_user_config`, `save_user_config`) must remain scoped by `user_id` to preserve multi-user data isolation; unused tags are automatically pruned for `user_id` and `link_grams` are synced inside `save_link` transactions (`ON DELETE CASCADE` cleans up grams and user config on delete).
 4. **Privacy (Public Repo):**
    - Never commit personal domains, personal self-hosted service names, or real secrets in code, tests, docs, or commit messages. Always use generic placeholders (`example.com`, `docs`, `notes`, `google`, `someSuperSecretValue`, etc.).
 
