@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { getConfig, saveConfig, UnauthorizedError } from '../api.js';
 
@@ -14,6 +14,9 @@ function validateFallbackSearchUrl(raw) {
   }
   if (!trimmed.includes('%s')) {
     return "Fallback search URL must contain '%s'.";
+  }
+  if (!/^[\x21-\x7e]+$/.test(trimmed)) {
+    return 'Fallback search URL must be a valid http:// or https:// URL without spaces or control characters.';
   }
   if (
     !(trimmed.startsWith('http://') || trimmed.startsWith('https://')) ||
@@ -40,36 +43,32 @@ export default function Settings({ onUnauthorized }) {
   const navigate = useNavigate();
   const [fallbackSearchUrl, setFallbackSearchUrl] = useState('');
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [savedNotice, setSavedNotice] = useState('');
 
-  useEffect(() => {
-    let active = true;
-    async function load() {
-      try {
-        const cfg = await getConfig();
-        if (!active) return;
-        setFallbackSearchUrl(cfg.fallbackSearchUrl || '');
-        setError('');
-      } catch (err) {
-        if (!active) return;
-        if (err instanceof UnauthorizedError) {
-          onUnauthorized?.(err.oidcEnabled);
-          return;
-        }
-        setError(err.message || 'Failed to load settings.');
-      } finally {
-        if (active) {
-          setLoading(false);
-        }
+  const loadConfig = useCallback(async () => {
+    setLoading(true);
+    setLoadError('');
+    try {
+      const cfg = await getConfig();
+      setFallbackSearchUrl(cfg.fallbackSearchUrl || '');
+      setError('');
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        onUnauthorized?.(err.oidcEnabled);
+        return;
       }
+      setLoadError(err.message || 'Failed to load settings.');
+    } finally {
+      setLoading(false);
     }
-    load();
-    return () => {
-      active = false;
-    };
   }, [onUnauthorized]);
+
+  useEffect(() => {
+    loadConfig();
+  }, [loadConfig]);
 
   async function handleSave(e) {
     e.preventDefault();
@@ -104,63 +103,90 @@ export default function Settings({ onUnauthorized }) {
     <div className="page-shell">
       <div className="card edit-card">
         <h1>Settings</h1>
-        {error && (
-          <p className="error" role="alert">
-            {error}
-          </p>
-        )}
-        {savedNotice && (
-          <p className="status-message" role="status">
-            {savedNotice}
-          </p>
-        )}
         {loading ? (
           <p className="muted">Loading…</p>
-        ) : (
-          <form onSubmit={handleSave} noValidate>
-            <div className="field">
-              <label htmlFor="fallback-search-url">Fallback Search URL</label>
-              <input
-                id="fallback-search-url"
-                type="text"
-                placeholder="https://search.example.com/?q=%s"
-                maxLength={MAX_FALLBACK_URL_CHARS}
-                autoFocus
-                value={fallbackSearchUrl}
-                onChange={(e) => {
-                  setFallbackSearchUrl(e.target.value);
-                  if (savedNotice) setSavedNotice('');
-                }}
-                disabled={busy}
-              />
-              <span className="hint">
-                Optional. When set, unmatched go-links redirect here with{' '}
-                <code>%s</code> replaced by your entire query, allowing{' '}
-                <code>golinks</code> to act as your browser&apos;s default search
-                engine. Leave empty to open the create-link page on misses.
-              </span>
-            </div>
-
+        ) : loadError ? (
+          <>
+            <p className="error" role="alert">
+              {loadError}
+            </p>
             <div className="actions">
               <div className="actions-left">
                 <button
-                  type="submit"
+                  type="button"
                   className="btn btn-primary"
-                  disabled={busy}
+                  onClick={loadConfig}
                 >
-                  {busy ? 'Saving…' : 'Save'}
+                  Retry
                 </button>
                 <button
                   type="button"
                   className="btn btn-secondary"
                   onClick={() => navigate('/')}
-                  disabled={busy}
                 >
                   Back
                 </button>
               </div>
             </div>
-          </form>
+          </>
+        ) : (
+          <>
+            {error && (
+              <p className="error" role="alert">
+                {error}
+              </p>
+            )}
+            {savedNotice && (
+              <p className="status-message" role="status">
+                {savedNotice}
+              </p>
+            )}
+            <form onSubmit={handleSave} noValidate>
+              <div className="field">
+                <label htmlFor="fallback-search-url">Fallback Search URL</label>
+                <input
+                  id="fallback-search-url"
+                  type="text"
+                  placeholder="https://search.example.com/?q=%s"
+                  maxLength={MAX_FALLBACK_URL_CHARS}
+                  autoFocus
+                  value={fallbackSearchUrl}
+                  onChange={(e) => {
+                    setFallbackSearchUrl(e.target.value);
+                    if (savedNotice) setSavedNotice('');
+                  }}
+                  disabled={busy}
+                />
+                <span className="hint">
+                  Optional. When set, unmatched go-links redirect here with{' '}
+                  <code>%s</code> replaced by your entire query, allowing{' '}
+                  <code>golinks</code> to act as your browser&apos;s default
+                  search engine. Leave empty to open the create-link page on
+                  misses.
+                </span>
+              </div>
+
+              <div className="actions">
+                <div className="actions-left">
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={busy}
+                  >
+                    {busy ? 'Saving…' : 'Save'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => navigate('/')}
+                    disabled={busy}
+                  >
+                    Back
+                  </button>
+                </div>
+              </div>
+            </form>
+          </>
         )}
       </div>
     </div>

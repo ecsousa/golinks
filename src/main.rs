@@ -382,6 +382,9 @@ fn validate_fallback_search_url(raw: &str) -> Result<Option<String>, &'static st
     if !trimmed.contains("%s") {
         return Err("Fallback search URL must contain '%s'.");
     }
+    if !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("Fallback search URL must not contain whitespace, control, or non-ASCII characters.");
+    }
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
         || trimmed.starts_with("http:///")
         || trimmed.starts_with("https:///")
@@ -390,7 +393,10 @@ fn validate_fallback_search_url(raw: &str) -> Result<Option<String>, &'static st
     }
     let parsed = url::Url::parse(trimmed)
         .map_err(|_| "Fallback search URL must be a valid http:// or https:// URL.")?;
-    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.has_host()
+        || HeaderValue::from_str(&trimmed.replace("%s", "x")).is_err()
+    {
         return Err("Fallback search URL must be a valid http:// or https:// URL.");
     }
     Ok(Some(trimmed.to_string()))
@@ -2597,6 +2603,11 @@ mod tests {
         assert!(validate_fallback_search_url("ftp://example.com/%s").is_err());
         assert!(validate_fallback_search_url("https:///search?q=%s").is_err());
         assert!(validate_fallback_search_url("not a url %s").is_err());
+        assert!(validate_fallback_search_url("https://search.example.com/\n?q=%s").is_err());
+        assert!(validate_fallback_search_url("https://search.example.com/\r\n?q=%s").is_err());
+        assert!(validate_fallback_search_url("https://search.example.com/\t?q=%s").is_err());
+        assert!(validate_fallback_search_url("https://search.example.com/ ?q=%s").is_err());
+        assert!(validate_fallback_search_url("https://search.example.com/café?q=%s").is_err());
 
         let too_long = format!("https://search.example.com/?q=%s&pad={}", "a".repeat(500));
         assert!(too_long.chars().count() > MAX_LINK_TARGET_CHARS);
