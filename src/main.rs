@@ -104,6 +104,12 @@ struct DeleteLinkRequest {
     key: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveConfigRequest {
+    fallback_search_url: String,
+}
+
 async fn add_security_headers(request: Request<axum::body::Body>, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
@@ -365,6 +371,31 @@ fn validate_link_target(target: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn validate_fallback_search_url(raw: &str) -> Result<Option<String>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_LINK_TARGET_CHARS {
+        return Err("Fallback search URL must be at most 512 characters.");
+    }
+    if !trimmed.contains("%s") {
+        return Err("Fallback search URL must contain '%s'.");
+    }
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        || trimmed.starts_with("http:///")
+        || trimmed.starts_with("https:///")
+    {
+        return Err("Fallback search URL must be a valid http:// or https:// URL.");
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| "Fallback search URL must be a valid http:// or https:// URL.")?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+        return Err("Fallback search URL must be a valid http:// or https:// URL.");
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 fn normalize_and_validate_tags(raw_tags: &[String]) -> Result<Vec<String>, &'static str> {
     let mut normalized = BTreeSet::new();
     for raw in raw_tags {
@@ -458,6 +489,29 @@ async fn handle_root_get(
                 }
                 Err(err) => {
                     eprintln!("Database error suggesting links for '{keyword}': {err}");
+                    json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
+                }
+            }
+        }
+        Some("getConfig") => {
+            let (user, refreshed_cookie) = match authenticate_session(&state, &headers).await {
+                Ok(Some(auth_res)) => auth_res,
+                Ok(None) => return unauthorized_json(&state),
+                Err(resp) => return resp,
+            };
+            match state.db.get_user_config(user.user_id).await {
+                Ok(cfg) => {
+                    let resp = (
+                        StatusCode::OK,
+                        Json(json!({
+                            "fallbackSearchUrl": cfg.fallback_search_url.unwrap_or_default(),
+                        })),
+                    )
+                        .into_response();
+                    with_set_cookie(resp, refreshed_cookie)
+                }
+                Err(err) => {
+                    eprintln!("Database error loading user config: {err}");
                     json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
                 }
             }
@@ -583,6 +637,44 @@ async fn handle_root_post(
                 }
             }
         }
+        "saveConfig" => {
+            let (user, refreshed_cookie) = match authenticate_session(&state, &headers).await {
+                Ok(Some(auth_res)) => auth_res,
+                Ok(None) => return unauthorized_json(&state),
+                Err(resp) => return resp,
+            };
+
+            let req: SaveConfigRequest = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON payload"),
+            };
+
+            let validated = match validate_fallback_search_url(&req.fallback_search_url) {
+                Ok(v) => v,
+                Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+            };
+
+            match state
+                .db
+                .save_user_config(user.user_id, validated.as_deref())
+                .await
+            {
+                Ok(cfg) => {
+                    let resp = (
+                        StatusCode::OK,
+                        Json(json!({
+                            "fallbackSearchUrl": cfg.fallback_search_url.unwrap_or_default(),
+                        })),
+                    )
+                        .into_response();
+                    with_set_cookie(resp, refreshed_cookie)
+                }
+                Err(err) => {
+                    eprintln!("Database error saving user config: {err}");
+                    json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
+                }
+            }
+        }
         _ => json_error(StatusCode::BAD_REQUEST, "Unknown action"),
     }
 }
@@ -629,6 +721,26 @@ async fn handle_redirect(
     {
         Ok(Some(t)) => t,
         Ok(None) => {
+            let fallback_url = match state.db.get_user_config(user.user_id).await {
+                Ok(cfg) => cfg.fallback_search_url,
+                Err(err) => {
+                    eprintln!("Database error loading user config: {err}");
+                    return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
+                }
+            };
+            if let Some(fallback_template) = fallback_url {
+                let raw_input = match uri.query() {
+                    Some(q) => format!("{trimmed}?{q}"),
+                    None => trimmed.to_string(),
+                };
+                let decoded_input = percent_decode_str(&raw_input).decode_utf8_lossy();
+                let encoded_input: String =
+                    form_urlencoded::byte_serialize(decoded_input.as_bytes()).collect();
+                let target = fallback_template.replace("%s", &encoded_input);
+                let resp = (StatusCode::FOUND, [(header::LOCATION, target)]).into_response();
+                return with_set_cookie(resp, refreshed_cookie);
+            }
+
             let encoded_key = utf8_percent_encode(link_key.as_ref(), NON_ALPHANUMERIC).to_string();
             let resp = (
                 StatusCode::FOUND,
@@ -2465,5 +2577,409 @@ mod tests {
             serde_json::from_slice(&no_param_bytes).unwrap();
         assert_eq!(no_param_payload["key"], json!("gogle"));
         assert_eq!(no_param_payload["rest"], json!(""));
+    }
+
+    #[test]
+    fn validate_fallback_search_url_rules() {
+        assert_eq!(validate_fallback_search_url(""), Ok(None));
+        assert_eq!(validate_fallback_search_url("   \t\n  "), Ok(None));
+        assert_eq!(
+            validate_fallback_search_url("https://search.example.com/?q=%s"),
+            Ok(Some("https://search.example.com/?q=%s".to_string()))
+        );
+        assert_eq!(
+            validate_fallback_search_url("  http://search.example.com/q/%s  "),
+            Ok(Some("http://search.example.com/q/%s".to_string()))
+        );
+
+        assert!(validate_fallback_search_url("https://search.example.com/?q=test").is_err());
+        assert!(validate_fallback_search_url("javascript:alert(%s)").is_err());
+        assert!(validate_fallback_search_url("ftp://example.com/%s").is_err());
+        assert!(validate_fallback_search_url("https:///search?q=%s").is_err());
+        assert!(validate_fallback_search_url("not a url %s").is_err());
+
+        let too_long = format!("https://search.example.com/?q=%s&pad={}", "a".repeat(500));
+        assert!(too_long.chars().count() > MAX_LINK_TARGET_CHARS);
+        assert!(validate_fallback_search_url(&too_long).is_err());
+    }
+
+    #[tokio::test]
+    async fn config_api_get_save_validate_and_clear() {
+        let (state, _dir) = test_state(true).await;
+        let cookie = make_jwt_cookie("golinks", "someSuperSecretValue");
+        let app = build_router(state);
+
+        // Unauthenticated requests are rejected with 401 + security headers
+        let unauth_get = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=getConfig")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_get.status(), StatusCode::UNAUTHORIZED);
+        assert_security_headers(unauth_get.headers());
+
+        let unauth_post = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/?action=saveConfig")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"fallbackSearchUrl":"https://search.example.com/?q=%s"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_post.status(), StatusCode::UNAUTHORIZED);
+        assert_security_headers(unauth_post.headers());
+
+        // Default config is empty and refreshes session cookie
+        let initial = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=getConfig")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(initial.status(), StatusCode::OK);
+        assert_security_headers(initial.headers());
+        assert!(
+            initial
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .any(|c| c.starts_with("golinks_auth="))
+        );
+        let initial_body: serde_json::Value =
+            serde_json::from_str(&body_text(initial).await).unwrap();
+        assert_eq!(initial_body, json!({ "fallbackSearchUrl": "" }));
+
+        // Invalid URL is rejected with 400
+        let invalid = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/?action=saveConfig")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"fallbackSearchUrl":"https://search.example.com/?q=missing"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        assert_security_headers(invalid.headers());
+
+        // Valid URL saves and persists
+        let saved = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/?action=saveConfig")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"fallbackSearchUrl":"https://search.example.com/?q=%s"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved.status(), StatusCode::OK);
+        assert_security_headers(saved.headers());
+        let saved_body: serde_json::Value = serde_json::from_str(&body_text(saved).await).unwrap();
+        assert_eq!(
+            saved_body,
+            json!({ "fallbackSearchUrl": "https://search.example.com/?q=%s" })
+        );
+
+        let fetched = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=getConfig")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fetched.status(), StatusCode::OK);
+        let fetched_body: serde_json::Value =
+            serde_json::from_str(&body_text(fetched).await).unwrap();
+        assert_eq!(
+            fetched_body,
+            json!({ "fallbackSearchUrl": "https://search.example.com/?q=%s" })
+        );
+
+        // Clearing with empty string resets back to empty
+        let cleared = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/?action=saveConfig")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"fallbackSearchUrl":""}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cleared.status(), StatusCode::OK);
+        let cleared_body: serde_json::Value =
+            serde_json::from_str(&body_text(cleared).await).unwrap();
+        assert_eq!(cleared_body, json!({ "fallbackSearchUrl": "" }));
+    }
+
+    #[tokio::test]
+    async fn redirect_miss_uses_fallback_search_url_when_configured() {
+        let (state, _dir) = test_state(true).await;
+        let cookie = make_jwt_cookie("golinks", "someSuperSecretValue");
+        let app = build_router(state);
+
+        // Configure fallback search URL
+        let save_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/?action=saveConfig")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"fallbackSearchUrl":"https://search.example.com/?q=%s"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_resp.status(), StatusCode::OK);
+
+        // Single-word miss -> fallback search URL, no pending cookie, session refreshed
+        let single_miss = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/unknown")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(single_miss.status(), StatusCode::FOUND);
+        assert_security_headers(single_miss.headers());
+        assert_eq!(
+            single_miss.headers().get(header::LOCATION).unwrap(),
+            "https://search.example.com/?q=unknown"
+        );
+        let set_cookies: Vec<&str> = single_miss
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert!(set_cookies.iter().any(|c| c.starts_with("golinks_auth=")));
+        assert!(
+            !set_cookies
+                .iter()
+                .any(|c| c.starts_with("golinks_pending_query="))
+        );
+
+        // Multi-word miss -> entire text substituted
+        let multi_miss = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/rust%20axum%20guide")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(multi_miss.status(), StatusCode::FOUND);
+        assert_eq!(
+            multi_miss.headers().get(header::LOCATION).unwrap(),
+            "https://search.example.com/?q=rust+axum+guide"
+        );
+
+        // Special characters and raw query string preserved and URL-encoded
+        let special_miss = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/c%2B%2B%20%26%20rust?a=1&b=2")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(special_miss.status(), StatusCode::FOUND);
+        assert_eq!(
+            special_miss.headers().get(header::LOCATION).unwrap(),
+            "https://search.example.com/?q=c%2B%2B+%26+rust%3Fa%3D1%26b%3D2"
+        );
+
+        // Matched link still redirects normally (not fallback)
+        let matched = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/docs")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(matched.status(), StatusCode::FOUND);
+        assert_eq!(
+            matched.headers().get(header::LOCATION).unwrap(),
+            "https://docs.example.com"
+        );
+
+        // Matched parameterized link still redirects normally
+        let matched_param = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/google%20hello")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(matched_param.status(), StatusCode::FOUND);
+        assert_eq!(
+            matched_param.headers().get(header::LOCATION).unwrap(),
+            "https://www.google.com/search?q=hello"
+        );
+
+        // Clearing fallback URL restores /#/edit/<key> + golinks_pending_query behavior
+        let clear_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/?action=saveConfig")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"fallbackSearchUrl":""}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clear_resp.status(), StatusCode::OK);
+
+        let restored_miss = app
+            .oneshot(
+                Request::builder()
+                    .uri("/unknown%20arg")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(restored_miss.status(), StatusCode::FOUND);
+        assert_eq!(
+            restored_miss.headers().get(header::LOCATION).unwrap(),
+            "/#/edit/unknown"
+        );
+        assert!(
+            restored_miss
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .any(|c| c.starts_with("golinks_pending_query="))
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_search_url_is_isolated_per_user() {
+        let (state, _server, _dir) = oidc_test_state().await;
+        let alice_secret = auth::derive_auth_token("alice-secret");
+        let bob_secret = auth::derive_auth_token("bob-secret");
+        let alice = state.db.sync_user("alice", &alice_secret).await.unwrap();
+        let _bob = state.db.sync_user("bob", &bob_secret).await.unwrap();
+
+        state
+            .db
+            .save_user_config(alice.user_id, Some("https://alice-search.example.com/?q=%s"))
+            .await
+            .unwrap();
+
+        let alice_cookie = make_jwt_cookie("alice", "alice-secret");
+        let bob_cookie = make_jwt_cookie("bob", "bob-secret");
+        let app = build_router(state);
+
+        let alice_miss = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/something%20else")
+                    .header(header::COOKIE, &alice_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alice_miss.status(), StatusCode::FOUND);
+        assert_eq!(
+            alice_miss.headers().get(header::LOCATION).unwrap(),
+            "https://alice-search.example.com/?q=something+else"
+        );
+
+        let bob_miss = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/something%20else")
+                    .header(header::COOKIE, &bob_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bob_miss.status(), StatusCode::FOUND);
+        assert_eq!(
+            bob_miss.headers().get(header::LOCATION).unwrap(),
+            "/#/edit/something"
+        );
+
+        let bob_cfg = app
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=getConfig")
+                    .header(header::COOKIE, &bob_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bob_cfg.status(), StatusCode::OK);
+        let bob_body: serde_json::Value = serde_json::from_str(&body_text(bob_cfg).await).unwrap();
+        assert_eq!(bob_body, json!({ "fallbackSearchUrl": "" }));
     }
 }
