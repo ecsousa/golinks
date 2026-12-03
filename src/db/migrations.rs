@@ -302,10 +302,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].get::<String, _>("version").trim(), "v0000004");
+        assert_eq!(rows[0].get::<String, _>("version").trim(), "v0000005");
         assert!(rows[0].get::<bool, _>("success"));
 
-        for table in ["users", "links", "tags", "link_tags", "link_grams"] {
+        for table in [
+            "users",
+            "links",
+            "tags",
+            "link_tags",
+            "link_grams",
+            "user_config",
+        ] {
             let count: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
             )
@@ -401,20 +408,20 @@ mod tests {
             full_schema: base.full_schema,
             migrations: &[
                 (
-                    "v0000005",
+                    "v0000006",
                     "CREATE TABLE audit_log (id INTEGER PRIMARY KEY, note TEXT NOT NULL);",
                 ),
                 (
-                    "v0000006",
+                    "v0000007",
                     "ALTER TABLE audit_log ADD COLUMN created_by TEXT NOT NULL DEFAULT 'system';",
                 ),
             ],
-            latest_version: "v0000006",
+            latest_version: "v0000007",
         };
 
         run_sqlite_migrations(pool, &synthetic_spec).await.unwrap();
 
-        // Verify v0000005 ran before v0000006 by using both the table and the added column.
+        // Verify v0000006 ran before v0000007 by using both the table and the added column.
         sqlx::query("INSERT INTO audit_log (note, created_by) VALUES (?, ?)")
             .bind("migrated")
             .bind("tester")
@@ -430,7 +437,7 @@ mod tests {
         .unwrap();
         assert_eq!(rows.len(), 3);
 
-        let expected = ["v0000004", "v0000005", "v0000006"];
+        let expected = ["v0000005", "v0000006", "v0000007"];
         for (row, exp_ver) in rows.iter().zip(expected.iter()) {
             assert_eq!(row.get::<String, _>("version").trim(), *exp_ver);
             assert!(row.get::<i64, _>("execution_time_ms") >= 0);
@@ -454,22 +461,22 @@ mod tests {
             full_schema: base.full_schema,
             migrations: &[
                 (
-                    "v0000005",
+                    "v0000006",
                     "CREATE TABLE should_rollback (id INTEGER PRIMARY KEY); THIS IS INVALID SQL;",
                 ),
                 (
-                    "v0000006",
+                    "v0000007",
                     "CREATE TABLE should_not_run (id INTEGER PRIMARY KEY);",
                 ),
             ],
-            latest_version: "v0000006",
+            latest_version: "v0000007",
         };
 
         let err = run_sqlite_migrations(pool, &failing_spec)
             .await
             .unwrap_err();
         assert!(
-            err.to_string().contains("v0000005"),
+            err.to_string().contains("v0000006"),
             "unexpected error: {err}"
         );
 
@@ -482,7 +489,7 @@ mod tests {
         assert_eq!(rolled_back_table, 0);
 
         let failed_row =
-            sqlx::query("SELECT success FROM schema_migration WHERE version = 'v0000005'")
+            sqlx::query("SELECT success FROM schema_migration WHERE version = 'v0000006'")
                 .fetch_one(pool)
                 .await
                 .unwrap();
@@ -493,20 +500,20 @@ mod tests {
             full_schema: base.full_schema,
             migrations: &[
                 (
-                    "v0000005",
+                    "v0000006",
                     "CREATE TABLE should_rollback (id INTEGER PRIMARY KEY);",
                 ),
                 (
-                    "v0000006",
+                    "v0000007",
                     "CREATE TABLE should_not_run (id INTEGER PRIMARY KEY);",
                 ),
             ],
-            latest_version: "v0000006",
+            latest_version: "v0000007",
         };
 
         let err2 = run_sqlite_migrations(pool, &fixed_spec).await.unwrap_err();
         assert!(
-            err2.to_string().contains("v0000005"),
+            err2.to_string().contains("v0000006"),
             "unexpected error: {err2}"
         );
 
@@ -595,7 +602,7 @@ mod tests {
                 .fetch_all(pool)
                 .await
                 .unwrap();
-        assert_eq!(versions, vec!["v0000002", "v0000003", "v0000004"]);
+        assert_eq!(versions, vec!["v0000002", "v0000003", "v0000004", "v0000005"]);
 
         let existing_target: String =
             sqlx::query_scalar("SELECT link_target FROM links WHERE link_keyword = 'docs'")
@@ -619,12 +626,18 @@ mod tests {
             .execute(pool)
             .await
             .unwrap();
+        sqlx::query(
+            "INSERT INTO user_config (user_id, fallback_search_url) VALUES (1, 'https://search.example.com/?q=%s')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
     }
 
     #[test]
     fn embedded_postgres_schema_contains_golinks_schema_and_tables() {
         let spec = embedded_postgres_spec();
-        assert_eq!(spec.latest_version, "v0000004");
+        assert_eq!(spec.latest_version, "v0000005");
         assert!(spec
             .full_schema
             .contains("CREATE SCHEMA IF NOT EXISTS golinks"));
@@ -635,5 +648,6 @@ mod tests {
         assert!(spec.full_schema.contains("golinks.tags"));
         assert!(spec.full_schema.contains("golinks.link_tags"));
         assert!(spec.full_schema.contains("golinks.link_grams"));
+        assert!(spec.full_schema.contains("golinks.user_config"));
     }
 }
