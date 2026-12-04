@@ -189,6 +189,12 @@ Run the Rust server with SQLite (it automatically picks up `frontend/dist/index.
 GOLINKS_USER_SECRET_KEY=someSuperSecretValue GOLINKS_SECURE_COOKIE=false cargo run
 ```
 
+Pass `-v` (or `--verbose`) to log each redirect's full received path, extracted keyword and resolution result, and final redirect target (`golinks`, `edit (fallback empty)`, or `fallback`):
+
+```bash
+GOLINKS_USER_SECRET_KEY=someSuperSecretValue GOLINKS_SECURE_COOKIE=false cargo run -- -v
+```
+
 Or run against PostgreSQL:
 
 ```bash

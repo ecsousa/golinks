@@ -52,12 +52,65 @@ pub enum AuthMode {
     Oidc(Arc<OidcService>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CliOptions {
+    verbose: bool,
+}
+
+fn parse_cli_args<I, S>(args: I) -> Result<CliOptions, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut verbose = false;
+    for arg in args.into_iter().skip(1) {
+        match arg.as_ref() {
+            "-v" | "--verbose" => verbose = true,
+            other => {
+                return Err(format!(
+                    "Unknown argument '{other}'. Usage: golinks [-v|--verbose]"
+                ));
+            }
+        }
+    }
+    Ok(CliOptions { verbose })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedirectKind {
+    Golinks,
+    EditFallbackEmpty,
+    Fallback,
+}
+
+fn format_verbose_redirect_log(
+    full_path: &str,
+    keyword: &str,
+    resolved_template: Option<&str>,
+    kind: RedirectKind,
+    final_redirect: &str,
+) -> String {
+    let resolution = match resolved_template {
+        Some(template) => format!("found (template={template:?})"),
+        None => "not found".to_string(),
+    };
+    let redirect_label = match kind {
+        RedirectKind::Golinks => "golinks",
+        RedirectKind::EditFallbackEmpty => "edit (fallback empty)",
+        RedirectKind::Fallback => "fallback",
+    };
+    format!(
+        "[verbose] path={full_path:?} keyword={keyword:?} resolved={resolution} redirect={redirect_label} -> {final_redirect:?}"
+    )
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Database,
     pub auth_mode: AuthMode,
     pub session_ttl_secs: u64,
     pub secure_cookie: bool,
+    pub verbose: bool,
     pub favicon: FaviconData,
     pub ui_html: Arc<String>,
 }
@@ -711,6 +764,10 @@ async fn handle_redirect(
         Err(resp) => return resp,
     };
 
+    let full_path = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| uri.path());
     let trimmed = uri.path().strip_prefix('/').unwrap_or(uri.path());
     if trimmed.is_empty() {
         let resp = (StatusCode::FOUND, [(header::LOCATION, "/".to_string())]).into_response();
@@ -743,16 +800,37 @@ async fn handle_redirect(
                 let encoded_input: String =
                     form_urlencoded::byte_serialize(decoded_input.as_bytes()).collect();
                 let target = fallback_template.replace("%s", &encoded_input);
+                if state.verbose {
+                    eprintln!(
+                        "{}",
+                        format_verbose_redirect_log(
+                            full_path,
+                            link_key.as_ref(),
+                            None,
+                            RedirectKind::Fallback,
+                            &target,
+                        )
+                    );
+                }
                 let resp = (StatusCode::FOUND, [(header::LOCATION, target)]).into_response();
                 return with_set_cookie(resp, refreshed_cookie);
             }
 
             let encoded_key = utf8_percent_encode(link_key.as_ref(), NON_ALPHANUMERIC).to_string();
-            let resp = (
-                StatusCode::FOUND,
-                [(header::LOCATION, format!("/#/edit/{encoded_key}"))],
-            )
-                .into_response();
+            let edit_location = format!("/#/edit/{encoded_key}");
+            if state.verbose {
+                eprintln!(
+                    "{}",
+                    format_verbose_redirect_log(
+                        full_path,
+                        link_key.as_ref(),
+                        None,
+                        RedirectKind::EditFallbackEmpty,
+                        &edit_location,
+                    )
+                );
+            }
+            let resp = (StatusCode::FOUND, [(header::LOCATION, edit_location)]).into_response();
             let pending_cookie =
                 build_pending_query_cookie(link_key.as_ref(), rest_raw, state.secure_cookie);
             let resp = with_set_cookie(resp, refreshed_cookie);
@@ -765,7 +843,7 @@ async fn handle_redirect(
     };
 
     let target = if !template.contains("%s") {
-        template
+        template.clone()
     } else if rest_raw.is_empty() {
         template.replace("%s", "")
     } else {
@@ -774,6 +852,19 @@ async fn handle_redirect(
             form_urlencoded::byte_serialize(decoded_rest.as_bytes()).collect();
         template.replace("%s", &encoded_rest)
     };
+
+    if state.verbose {
+        eprintln!(
+            "{}",
+            format_verbose_redirect_log(
+                full_path,
+                link_key.as_ref(),
+                Some(&template),
+                RedirectKind::Golinks,
+                &target,
+            )
+        );
+    }
 
     let resp = (StatusCode::FOUND, [(header::LOCATION, target)]).into_response();
     with_set_cookie(resp, refreshed_cookie)
@@ -885,6 +976,14 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() {
+    let cli = match parse_cli_args(std::env::args()) {
+        Ok(opts) => opts,
+        Err(err) => {
+            eprintln!("Startup failed: {err}");
+            std::process::exit(1);
+        }
+    };
+
     let app_cfg = match AppConfig::from_env() {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -967,6 +1066,7 @@ async fn main() {
         auth_mode,
         session_ttl_secs,
         secure_cookie,
+        verbose: cli.verbose,
         favicon,
         ui_html,
     };
@@ -980,8 +1080,8 @@ async fn main() {
     };
 
     eprintln!(
-        "Listening on {addr} (db={db_desc}, {auth_desc}, session_ttl_days={})",
-        app_cfg.session_ttl_days
+        "Listening on {addr} (db={db_desc}, {auth_desc}, session_ttl_days={}, verbose={})",
+        app_cfg.session_ttl_days, cli.verbose
     );
     if let Err(err) = axum::serve(listener, build_router(state))
         .with_graceful_shutdown(shutdown_signal())
@@ -1065,6 +1165,7 @@ mod tests {
             },
             session_ttl_secs: TEST_SESSION_TTL_SECS,
             secure_cookie,
+            verbose: false,
             favicon: default_favicon(),
             ui_html: Arc::new("<!DOCTYPE html><html><body>UI</body></html>".to_string()),
         };
@@ -1768,6 +1869,7 @@ mod tests {
             auth_mode: AuthMode::Oidc(service),
             session_ttl_secs: TEST_SESSION_TTL_SECS,
             secure_cookie: false,
+            verbose: false,
             favicon: default_favicon(),
             ui_html: Arc::new("<!DOCTYPE html><html><body>UI</body></html>".to_string()),
         };
@@ -2992,5 +3094,61 @@ mod tests {
         assert_eq!(bob_cfg.status(), StatusCode::OK);
         let bob_body: serde_json::Value = serde_json::from_str(&body_text(bob_cfg).await).unwrap();
         assert_eq!(bob_body, json!({ "fallbackSearchUrl": "" }));
+    }
+
+    #[test]
+    fn parse_cli_args_supports_verbose_flag_and_rejects_unknown() {
+        assert_eq!(
+            parse_cli_args(["golinks"]),
+            Ok(CliOptions { verbose: false })
+        );
+        assert_eq!(
+            parse_cli_args(["golinks", "-v"]),
+            Ok(CliOptions { verbose: true })
+        );
+        assert_eq!(
+            parse_cli_args(["golinks", "--verbose"]),
+            Ok(CliOptions { verbose: true })
+        );
+        assert!(parse_cli_args(["golinks", "--unknown"]).is_err());
+    }
+
+    #[test]
+    fn format_verbose_redirect_log_covers_golinks_edit_and_fallback() {
+        let golinks_line = format_verbose_redirect_log(
+            "/google%20rust",
+            "google",
+            Some("https://www.google.com/search?q=%s"),
+            RedirectKind::Golinks,
+            "https://www.google.com/search?q=rust",
+        );
+        assert!(golinks_line.contains("path=\"/google%20rust\""));
+        assert!(golinks_line.contains("keyword=\"google\""));
+        assert!(golinks_line.contains("resolved=found (template=\"https://www.google.com/search?q=%s\")"));
+        assert!(golinks_line.contains("redirect=golinks -> \"https://www.google.com/search?q=rust\""));
+
+        let edit_line = format_verbose_redirect_log(
+            "/unknown%20arg",
+            "unknown",
+            None,
+            RedirectKind::EditFallbackEmpty,
+            "/#/edit/unknown",
+        );
+        assert!(edit_line.contains("path=\"/unknown%20arg\""));
+        assert!(edit_line.contains("keyword=\"unknown\""));
+        assert!(edit_line.contains("resolved=not found"));
+        assert!(edit_line.contains("redirect=edit (fallback empty) -> \"/#/edit/unknown\""));
+
+        let fallback_line = format_verbose_redirect_log(
+            "/rust%20axum?tab=1",
+            "rust",
+            None,
+            RedirectKind::Fallback,
+            "https://search.example.com/?q=rust+axum%3Ftab%3D1",
+        );
+        assert!(fallback_line.contains("path=\"/rust%20axum?tab=1\""));
+        assert!(fallback_line.contains("keyword=\"rust\""));
+        assert!(fallback_line.contains("resolved=not found"));
+        assert!(fallback_line.contains("redirect=fallback -> \"https://search.example.com/?q=rust+axum%3Ftab%3D1\""));
     }
 }
