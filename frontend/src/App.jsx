@@ -5,6 +5,7 @@ import { INITIAL_FILTER_STATE, reconcileFilters } from './filterState.js';
 import LoginPage from './components/LoginPage.jsx';
 import LinkList from './components/LinkList.jsx';
 import EditLink from './components/EditLink.jsx';
+import Settings from './components/Settings.jsx';
 
 function getSafeNextPath() {
   const params = new URLSearchParams(window.location.search);
@@ -141,6 +142,10 @@ export default function App() {
               onUnauthorized={handleUnauthorized}
             />
           }
+        />
+        <Route
+          path="/settings"
+          element={<Settings onUnauthorized={handleUnauthorized} />}
         />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>

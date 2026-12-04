@@ -70,6 +70,12 @@ pub struct LinksPayload {
     pub tags: Vec<String>,
 }
 
+/// Per-user configuration persisted in `user_config`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserConfig {
+    pub fallback_search_url: Option<String>,
+}
+
 fn user_from_row((user_id, user_name, user_secret): (i32, String, String)) -> User {
     User {
         user_id,
@@ -842,6 +848,72 @@ impl Database {
         Ok(rows)
     }
 
+    /// Returns the persisted per-user configuration, or defaults if none has been saved.
+    pub async fn get_user_config(&self, user_id: i32) -> Result<UserConfig, DbError> {
+        let row = match &self.backend {
+            Backend::Sqlite(pool) => {
+                sqlx::query_as::<_, (Option<String>,)>(
+                    "SELECT fallback_search_url FROM user_config WHERE user_id = ?",
+                )
+                .bind(user_id)
+                .fetch_optional(pool)
+                .await?
+            }
+            Backend::Postgres(pool) => {
+                sqlx::query_as::<_, (Option<String>,)>(
+                    "SELECT fallback_search_url FROM user_config WHERE user_id = $1",
+                )
+                .bind(user_id)
+                .fetch_optional(pool)
+                .await?
+            }
+        };
+
+        Ok(UserConfig {
+            fallback_search_url: row.and_then(|(url,)| url),
+        })
+    }
+
+    /// Upserts per-user configuration in `user_config`.
+    pub async fn save_user_config(
+        &self,
+        user_id: i32,
+        fallback_search_url: Option<&str>,
+    ) -> Result<UserConfig, DbError> {
+        match &self.backend {
+            Backend::Sqlite(pool) => {
+                sqlx::query(
+                    "INSERT INTO user_config (user_id, fallback_search_url, updated_on) \
+                     VALUES (?, ?, CURRENT_TIMESTAMP) \
+                     ON CONFLICT (user_id) DO UPDATE SET \
+                         fallback_search_url = excluded.fallback_search_url, \
+                         updated_on = CURRENT_TIMESTAMP",
+                )
+                .bind(user_id)
+                .bind(fallback_search_url)
+                .execute(pool)
+                .await?;
+            }
+            Backend::Postgres(pool) => {
+                sqlx::query(
+                    "INSERT INTO user_config (user_id, fallback_search_url, updated_on) \
+                     VALUES ($1, $2, CURRENT_TIMESTAMP) \
+                     ON CONFLICT (user_id) DO UPDATE SET \
+                         fallback_search_url = EXCLUDED.fallback_search_url, \
+                         updated_on = CURRENT_TIMESTAMP",
+                )
+                .bind(user_id)
+                .bind(fallback_search_url)
+                .execute(pool)
+                .await?;
+            }
+        }
+
+        Ok(UserConfig {
+            fallback_search_url: fallback_search_url.map(str::to_owned),
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn sqlite_pool(&self) -> &SqlitePool {
         match &self.backend {
@@ -1600,5 +1672,70 @@ mod tests {
             .expect("deleted row");
         assert!(!remaining.links.contains_key("docs"));
         assert!(remaining.tags.is_empty());
+    }
+
+    #[tokio::test]
+    async fn user_config_defaults_empty_and_persists_per_user() {
+        let db = setup_memory_db().await;
+        let alice = db
+            .sync_user("alice", &derive_auth_token("alice-secret"))
+            .await
+            .expect("create alice");
+        let bob = db
+            .sync_user("bob", &derive_auth_token("bob-secret"))
+            .await
+            .expect("create bob");
+
+        assert_eq!(
+            db.get_user_config(alice.user_id).await.unwrap(),
+            UserConfig {
+                fallback_search_url: None,
+            }
+        );
+        assert_eq!(
+            db.get_user_config(bob.user_id).await.unwrap(),
+            UserConfig {
+                fallback_search_url: None,
+            }
+        );
+
+        let saved = db
+            .save_user_config(alice.user_id, Some("https://search.example.com/?q=%s"))
+            .await
+            .unwrap();
+        assert_eq!(
+            saved,
+            UserConfig {
+                fallback_search_url: Some("https://search.example.com/?q=%s".to_string()),
+            }
+        );
+        assert_eq!(db.get_user_config(alice.user_id).await.unwrap(), saved);
+        assert_eq!(
+            db.get_user_config(bob.user_id).await.unwrap(),
+            UserConfig {
+                fallback_search_url: None,
+            }
+        );
+
+        let updated = db
+            .save_user_config(alice.user_id, Some("https://other.example.com/search?q=%s"))
+            .await
+            .unwrap();
+        assert_eq!(
+            updated,
+            UserConfig {
+                fallback_search_url: Some("https://other.example.com/search?q=%s".to_string()),
+            }
+        );
+        assert_eq!(db.get_user_config(alice.user_id).await.unwrap(), updated);
+
+        let cleared = db.save_user_config(alice.user_id, None).await.unwrap();
+        assert_eq!(
+            cleared,
+            UserConfig {
+                fallback_search_url: None,
+            }
+        );
+        assert_eq!(db.get_user_config(alice.user_id).await.unwrap(), cleared);
     }
 }
