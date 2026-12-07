@@ -2,27 +2,11 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { HashRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { getLinks, UnauthorizedError } from './api.js';
 import { INITIAL_FILTER_STATE, reconcileFilters } from './filterState.js';
+import { navigateAfterLogin } from './postLogin.js';
 import LoginPage from './components/LoginPage.jsx';
 import LinkList from './components/LinkList.jsx';
 import EditLink from './components/EditLink.jsx';
 import Settings from './components/Settings.jsx';
-
-function getSafeNextPath() {
-  const params = new URLSearchParams(window.location.search);
-  const next = params.get('next');
-  if (
-    next &&
-    next.startsWith('/') &&
-    !next.startsWith('//') &&
-    !next.includes('\\') &&
-    !next.includes('\r') &&
-    !next.includes('\n') &&
-    next !== '/'
-  ) {
-    return next;
-  }
-  return null;
-}
 
 export default function App() {
   const [status, setStatus] = useState('loading'); // 'loading' | 'unauthenticated' | 'authenticated' | 'error'
@@ -64,15 +48,9 @@ export default function App() {
     refreshLinks();
   }, [refreshLinks]);
 
-  const handleLoginSuccess = useCallback(async () => {
-    const nextPath = getSafeNextPath();
-    if (nextPath) {
-      window.location.replace(nextPath);
-      return;
-    }
-    setStatus('loading');
-    await refreshLinks();
-  }, [refreshLinks]);
+  const handleLoginSuccess = useCallback(() => {
+    navigateAfterLogin(window.location);
+  }, []);
 
   const handleUnauthorized = useCallback((oidcEnabled = false) => {
     if (oidcEnabled) {
