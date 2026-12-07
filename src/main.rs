@@ -34,10 +34,12 @@ const PENDING_QUERY_TTL_SECS: u64 = 60;
 const MAX_PENDING_QUERY_COOKIE_BYTES: usize = 2048;
 const SUGGEST_CANDIDATE_LIMIT: usize = 25;
 const SUGGEST_RESULT_LIMIT: usize = 3;
+const OPENSEARCH_GOLINKS_LIMIT: usize = 5;
+const OPENSEARCH_TOTAL_LIMIT: usize = 10;
 
 const FALLBACK_UI_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
-<head><meta charset="utf-8"><title>Golinks</title></head>
+<head><meta charset="utf-8"><title>Golinks</title><link rel="search" type="application/opensearchdescription+xml" title="Golinks" href="/?action=opensearch"></head>
 <body><p>Frontend bundle not found. Build <code>frontend/</code> and place <code>index.html</code> in <code>public/</code> or <code>frontend/dist/</code>.</p></body>
 </html>"#;
 
@@ -112,6 +114,8 @@ pub struct AppState {
     pub session_ttl_secs: u64,
     pub secure_cookie: bool,
     pub verbose: bool,
+    pub public_url: Option<String>,
+    pub http_client: reqwest::Client,
     pub favicon: FaviconData,
     pub ui_html: Arc<String>,
 }
@@ -126,6 +130,7 @@ impl AppState {
 struct RootQuery {
     action: Option<String>,
     keyword: Option<String>,
+    q: Option<String>,
     code: Option<String>,
     state: Option<String>,
     error: Option<String>,
@@ -162,6 +167,8 @@ struct DeleteLinkRequest {
 #[serde(rename_all = "camelCase")]
 struct SaveConfigRequest {
     fallback_search_url: String,
+    #[serde(default)]
+    fallback_suggestions_url: String,
 }
 
 async fn add_security_headers(request: Request<axum::body::Body>, next: Next) -> Response {
@@ -425,33 +432,43 @@ fn validate_link_target(target: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn validate_fallback_search_url(raw: &str) -> Result<Option<String>, &'static str> {
+fn validate_fallback_search_url(raw: &str) -> Result<Option<String>, String> {
+    validate_template_url(raw, "Fallback search URL")
+}
+
+fn validate_template_url(raw: &str, field_name: &str) -> Result<Option<String>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
     if trimmed.chars().count() > MAX_LINK_TARGET_CHARS {
-        return Err("Fallback search URL must be at most 512 characters.");
+        return Err(format!("{field_name} must be at most 512 characters."));
     }
     if !trimmed.contains("%s") {
-        return Err("Fallback search URL must contain '%s'.");
+        return Err(format!("{field_name} must contain '%s'."));
     }
     if !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err("Fallback search URL must not contain whitespace, control, or non-ASCII characters.");
+        return Err(format!(
+            "{field_name} must not contain whitespace, control, or non-ASCII characters."
+        ));
     }
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
         || trimmed.starts_with("http:///")
         || trimmed.starts_with("https:///")
     {
-        return Err("Fallback search URL must be a valid http:// or https:// URL.");
+        return Err(format!(
+            "{field_name} must be a valid http:// or https:// URL."
+        ));
     }
     let parsed = url::Url::parse(trimmed)
-        .map_err(|_| "Fallback search URL must be a valid http:// or https:// URL.")?;
+        .map_err(|_| format!("{field_name} must be a valid http:// or https:// URL."))?;
     if !matches!(parsed.scheme(), "http" | "https")
         || !parsed.has_host()
         || HeaderValue::from_str(&trimmed.replace("%s", "x")).is_err()
     {
-        return Err("Fallback search URL must be a valid http:// or https:// URL.");
+        return Err(format!(
+            "{field_name} must be a valid http:// or https:// URL."
+        ));
     }
     Ok(Some(trimmed.to_string()))
 }
@@ -565,6 +582,7 @@ async fn handle_root_get(
                         StatusCode::OK,
                         Json(json!({
                             "fallbackSearchUrl": cfg.fallback_search_url.unwrap_or_default(),
+                            "fallbackSuggestionsUrl": cfg.fallback_suggestions_url.unwrap_or_default(),
                         })),
                     )
                         .into_response();
@@ -575,6 +593,105 @@ async fn handle_root_get(
                     json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
                 }
             }
+        }
+        Some("opensearch") => {
+            let origin = opensearch::resolve_public_origin(
+                state.public_url.as_deref(),
+                &headers,
+                state.secure_cookie,
+            );
+            let xml = opensearch::render_opensearch_xml(&origin, state.favicon.content_type);
+            (
+                StatusCode::OK,
+                [(
+                    header::CONTENT_TYPE,
+                    "application/opensearchdescription+xml; charset=utf-8",
+                )],
+                xml,
+            )
+                .into_response()
+        }
+        Some("opensearchSuggest") => {
+            let raw_q = query.q.as_deref().unwrap_or("");
+            let trimmed_q = raw_q.trim();
+            let make_suggest_resp = |suggestions: Vec<String>| {
+                let body = serde_json::to_string(&json!([raw_q, suggestions]))
+                    .unwrap_or_else(|_| "[\"\",[]]".to_string());
+                (
+                    StatusCode::OK,
+                    [(
+                        header::CONTENT_TYPE,
+                        "application/x-suggestions+json; charset=utf-8",
+                    )],
+                    body,
+                )
+                    .into_response()
+            };
+
+            let (user, refreshed_cookie) = match authenticate_session(&state, &headers).await {
+                Ok(Some(auth_res)) => auth_res,
+                Ok(None) | Err(_) => return make_suggest_resp(Vec::new()),
+            };
+
+            if trimmed_q.is_empty() {
+                return with_set_cookie(make_suggest_resp(Vec::new()), refreshed_cookie);
+            }
+
+            let user_cfg = state
+                .db
+                .get_user_config(user.user_id)
+                .await
+                .unwrap_or_default();
+            let is_single_token = !trimmed_q.chars().any(char::is_whitespace);
+
+            let suggestions = if is_single_token {
+                let db_fut = state.db.find_similar_link_candidates(
+                    user.user_id,
+                    trimmed_q,
+                    SUGGEST_CANDIDATE_LIMIT,
+                );
+                let upstream_fut = async {
+                    match user_cfg.fallback_suggestions_url.as_deref() {
+                        Some(template) => {
+                            opensearch::fetch_upstream_suggestions(
+                                &state.http_client,
+                                template,
+                                trimmed_q,
+                            )
+                            .await
+                        }
+                        None => Vec::new(),
+                    }
+                };
+                let (db_res, upstream) = tokio::join!(db_fut, upstream_fut);
+                let golink_keywords = match db_res {
+                    Ok(candidates) => similarity::rank_autocomplete_keywords(
+                        trimmed_q,
+                        candidates,
+                        OPENSEARCH_GOLINKS_LIMIT,
+                    ),
+                    Err(err) => {
+                        eprintln!("Database error suggesting opensearch links for '{trimmed_q}': {err}");
+                        Vec::new()
+                    }
+                };
+                opensearch::blend_suggestions(golink_keywords, upstream, OPENSEARCH_TOTAL_LIMIT)
+            } else {
+                match user_cfg.fallback_suggestions_url.as_deref() {
+                    Some(template) => {
+                        let upstream = opensearch::fetch_upstream_suggestions(
+                            &state.http_client,
+                            template,
+                            trimmed_q,
+                        )
+                        .await;
+                        opensearch::blend_suggestions(Vec::new(), upstream, OPENSEARCH_TOTAL_LIMIT)
+                    }
+                    None => Vec::new(),
+                }
+            };
+
+            with_set_cookie(make_suggest_resp(suggestions), refreshed_cookie)
         }
         Some(_) => json_error(StatusCode::BAD_REQUEST, "Unknown action"),
     }
@@ -709,14 +826,25 @@ async fn handle_root_post(
                 Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON payload"),
             };
 
-            let validated = match validate_fallback_search_url(&req.fallback_search_url) {
+            let validated_search = match validate_fallback_search_url(&req.fallback_search_url) {
+                Ok(v) => v,
+                Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+            };
+            let validated_suggestions = match validate_template_url(
+                &req.fallback_suggestions_url,
+                "Fallback suggestions URL",
+            ) {
                 Ok(v) => v,
                 Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
             };
 
             match state
                 .db
-                .save_user_config(user.user_id, validated.as_deref(), None)
+                .save_user_config(
+                    user.user_id,
+                    validated_search.as_deref(),
+                    validated_suggestions.as_deref(),
+                )
                 .await
             {
                 Ok(cfg) => {
@@ -724,6 +852,7 @@ async fn handle_root_post(
                         StatusCode::OK,
                         Json(json!({
                             "fallbackSearchUrl": cfg.fallback_search_url.unwrap_or_default(),
+                            "fallbackSuggestionsUrl": cfg.fallback_suggestions_url.unwrap_or_default(),
                         })),
                     )
                         .into_response();
@@ -793,14 +922,8 @@ async fn handle_redirect(
                 }
             };
             if let Some(fallback_template) = fallback_url {
-                let raw_input = match uri.query() {
-                    Some(q) => format!("{trimmed}?{q}"),
-                    None => trimmed.to_string(),
-                };
-                let decoded_input = percent_decode_str(&raw_input).decode_utf8_lossy();
-                let encoded_input: String =
-                    form_urlencoded::byte_serialize(decoded_input.as_bytes()).collect();
-                let target = fallback_template.replace("%s", &encoded_input);
+                let target =
+                    build_fallback_redirect_target(&fallback_template, trimmed, uri.query());
                 if state.verbose {
                     eprintln!(
                         "{}",
@@ -843,15 +966,34 @@ async fn handle_redirect(
         }
     };
 
-    let target = if !template.contains("%s") {
-        template.clone()
+    let (target, redirect_kind) = if !template.contains("%s") {
+        let decoded_rest = percent_decode_str(rest_raw).decode_utf8_lossy();
+        if !decoded_rest.trim().is_empty() {
+            let fallback_url = match state.db.get_user_config(user.user_id).await {
+                Ok(cfg) => cfg.fallback_search_url,
+                Err(err) => {
+                    eprintln!("Database error loading user config: {err}");
+                    return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
+                }
+            };
+            if let Some(fallback_template) = fallback_url {
+                (
+                    build_fallback_redirect_target(&fallback_template, trimmed, uri.query()),
+                    RedirectKind::Fallback,
+                )
+            } else {
+                (template.clone(), RedirectKind::Golinks)
+            }
+        } else {
+            (template.clone(), RedirectKind::Golinks)
+        }
     } else if rest_raw.is_empty() {
-        template.replace("%s", "")
+        (template.replace("%s", ""), RedirectKind::Golinks)
     } else {
         let decoded_rest = percent_decode_str(rest_raw).decode_utf8_lossy();
         let encoded_rest: String =
             form_urlencoded::byte_serialize(decoded_rest.as_bytes()).collect();
-        template.replace("%s", &encoded_rest)
+        (template.replace("%s", &encoded_rest), RedirectKind::Golinks)
     };
 
     if state.verbose {
@@ -861,7 +1003,7 @@ async fn handle_redirect(
                 full_path,
                 link_key.as_ref(),
                 Some(&template),
-                RedirectKind::Golinks,
+                redirect_kind,
                 &target,
             )
         );
@@ -869,6 +1011,21 @@ async fn handle_redirect(
 
     let resp = (StatusCode::FOUND, [(header::LOCATION, target)]).into_response();
     with_set_cookie(resp, refreshed_cookie)
+}
+
+fn build_fallback_redirect_target(
+    fallback_template: &str,
+    trimmed: &str,
+    query: Option<&str>,
+) -> String {
+    let raw_input = match query {
+        Some(q) => format!("{trimmed}?{q}"),
+        None => trimmed.to_string(),
+    };
+    let decoded_input = percent_decode_str(&raw_input).decode_utf8_lossy();
+    let encoded_input: String =
+        form_urlencoded::byte_serialize(decoded_input.as_bytes()).collect();
+    fallback_template.replace("%s", &encoded_input)
 }
 
 /// Splits the request path on the first space separator (`%20` or literal space).
@@ -1068,6 +1225,8 @@ async fn main() {
         session_ttl_secs,
         secure_cookie,
         verbose: cli.verbose,
+        public_url: app_cfg.public_url,
+        http_client: opensearch::build_http_client(),
         favicon,
         ui_html,
     };
@@ -1167,6 +1326,8 @@ mod tests {
             session_ttl_secs: TEST_SESSION_TTL_SECS,
             secure_cookie,
             verbose: false,
+            public_url: None,
+            http_client: opensearch::build_http_client(),
             favicon: default_favicon(),
             ui_html: Arc::new("<!DOCTYPE html><html><body>UI</body></html>".to_string()),
         };
@@ -1871,6 +2032,8 @@ mod tests {
             session_ttl_secs: TEST_SESSION_TTL_SECS,
             secure_cookie: false,
             verbose: false,
+            public_url: None,
+            http_client: opensearch::build_http_client(),
             favicon: default_favicon(),
             ui_html: Arc::new("<!DOCTYPE html><html><body>UI</body></html>".to_string()),
         };
@@ -2778,7 +2941,10 @@ mod tests {
         );
         let initial_body: serde_json::Value =
             serde_json::from_str(&body_text(initial).await).unwrap();
-        assert_eq!(initial_body, json!({ "fallbackSearchUrl": "" }));
+        assert_eq!(
+            initial_body,
+            json!({ "fallbackSearchUrl": "", "fallbackSuggestionsUrl": "" })
+        );
 
         // Invalid URL is rejected with 400
         let invalid = app
@@ -2820,7 +2986,10 @@ mod tests {
         let saved_body: serde_json::Value = serde_json::from_str(&body_text(saved).await).unwrap();
         assert_eq!(
             saved_body,
-            json!({ "fallbackSearchUrl": "https://search.example.com/?q=%s" })
+            json!({
+                "fallbackSearchUrl": "https://search.example.com/?q=%s",
+                "fallbackSuggestionsUrl": "",
+            })
         );
 
         let fetched = app
@@ -2839,7 +3008,10 @@ mod tests {
             serde_json::from_str(&body_text(fetched).await).unwrap();
         assert_eq!(
             fetched_body,
-            json!({ "fallbackSearchUrl": "https://search.example.com/?q=%s" })
+            json!({
+                "fallbackSearchUrl": "https://search.example.com/?q=%s",
+                "fallbackSuggestionsUrl": "",
+            })
         );
 
         // Clearing with empty string resets back to empty
@@ -2859,7 +3031,10 @@ mod tests {
         assert_eq!(cleared.status(), StatusCode::OK);
         let cleared_body: serde_json::Value =
             serde_json::from_str(&body_text(cleared).await).unwrap();
-        assert_eq!(cleared_body, json!({ "fallbackSearchUrl": "" }));
+        assert_eq!(
+            cleared_body,
+            json!({ "fallbackSearchUrl": "", "fallbackSuggestionsUrl": "" })
+        );
     }
 
     #[tokio::test]
@@ -3098,7 +3273,10 @@ mod tests {
             .unwrap();
         assert_eq!(bob_cfg.status(), StatusCode::OK);
         let bob_body: serde_json::Value = serde_json::from_str(&body_text(bob_cfg).await).unwrap();
-        assert_eq!(bob_body, json!({ "fallbackSearchUrl": "" }));
+        assert_eq!(
+            bob_body,
+            json!({ "fallbackSearchUrl": "", "fallbackSuggestionsUrl": "" })
+        );
     }
 
     #[test]
@@ -3155,5 +3333,425 @@ mod tests {
         assert!(fallback_line.contains("keyword=\"rust\""));
         assert!(fallback_line.contains("resolved=not found"));
         assert!(fallback_line.contains("redirect=fallback -> \"https://search.example.com/?q=rust+axum%3Ftab%3D1\""));
+    }
+
+    #[tokio::test]
+    async fn opensearch_xml_infers_proxy_origin_and_respects_public_url_override() {
+        let (mut state, _dir) = test_state(true).await;
+        let app = build_router(state.clone());
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=opensearch")
+                    .header("x-forwarded-proto", "https")
+                    .header("x-forwarded-host", "go.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_security_headers(resp.headers());
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/opensearchdescription+xml; charset=utf-8")
+        );
+        let xml = body_text(resp).await;
+        assert!(xml.contains("template=\"https://go.example.com/{searchTerms}\""));
+        assert!(xml.contains(
+            "template=\"https://go.example.com/?action=opensearchSuggest&amp;q={searchTerms}\""
+        ));
+
+        state.public_url = Some("https://override.example.com".to_string());
+        let app2 = build_router(state);
+        let resp2 = app2
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=opensearch")
+                    .header("x-forwarded-proto", "http")
+                    .header("x-forwarded-host", "ignored.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let xml2 = body_text(resp2).await;
+        assert!(xml2.contains("template=\"https://override.example.com/{searchTerms}\""));
+    }
+
+    #[tokio::test]
+    async fn opensearch_suggest_returns_empty_when_unauthenticated_and_golinks_only_without_fallback()
+    {
+        let (state, _dir) = test_state(false).await;
+        let app = build_router(state);
+
+        // Unauthenticated omnibox request returns 200 OK with empty suggestions (never 401/302).
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=opensearchSuggest&q=doc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::OK);
+        assert_security_headers(unauth.headers());
+        assert_eq!(
+            unauth
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/x-suggestions+json; charset=utf-8")
+        );
+        let unauth_json: serde_json::Value =
+            serde_json::from_str(&body_text(unauth).await).unwrap();
+        assert_eq!(unauth_json, json!(["doc", []]));
+
+        // Authenticated without fallbackSuggestionsUrl returns matching go-links only.
+        let cookie = make_jwt_cookie("golinks", "someSuperSecretValue");
+        let authed = app
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=opensearchSuggest&q=doc")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), StatusCode::OK);
+        assert!(authed.headers().get(header::SET_COOKIE).is_some());
+        let authed_json: serde_json::Value =
+            serde_json::from_str(&body_text(authed).await).unwrap();
+        assert_eq!(authed_json, json!(["doc", ["docs"]]));
+    }
+
+    #[tokio::test]
+    async fn opensearch_suggest_blends_single_token_and_uses_upstream_only_for_multi_token() {
+        let mock_app = Router::new()
+            .route(
+                "/suggest",
+                get(|Query(params): Query<std::collections::HashMap<String, String>>| async move {
+                    let q = params.get("q").cloned().unwrap_or_default();
+                    let body = if q == "doc" {
+                        json!([q, ["docs", "docker", "documentation"]])
+                    } else {
+                        json!([q, ["docs tutorial rust", "docs tutorial guide"]])
+                    };
+                    (StatusCode::OK, Json(body))
+                }),
+            )
+            .route(
+                "/fail",
+                get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, mock_app).await.unwrap();
+        });
+
+        let (state, _dir) = test_state(false).await;
+        let app = build_router(state);
+        let cookie = make_jwt_cookie("golinks", "someSuperSecretValue");
+
+        let save_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/?action=saveConfig")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "fallbackSearchUrl": "https://search.example.com/?q=%s",
+                            "fallbackSuggestionsUrl": format!("http://{addr}/suggest?q=%s"),
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_resp.status(), StatusCode::OK);
+
+        // Single-token: go-links first, deduplicated with upstream suggestions.
+        let single = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=opensearchSuggest&q=doc")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(single.status(), StatusCode::OK);
+        let single_json: serde_json::Value =
+            serde_json::from_str(&body_text(single).await).unwrap();
+        assert_eq!(
+            single_json,
+            json!(["doc", ["docs", "docker", "documentation"]])
+        );
+
+        // Multi-token: skips go-link matching and returns upstream suggestions only.
+        let multi = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=opensearchSuggest&q=docs%20tutorial")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(multi.status(), StatusCode::OK);
+        let multi_json: serde_json::Value = serde_json::from_str(&body_text(multi).await).unwrap();
+        assert_eq!(
+            multi_json,
+            json!(["docs tutorial", ["docs tutorial rust", "docs tutorial guide"]])
+        );
+
+        // Upstream error gracefully falls back to go-link suggestions only.
+        let save_fail = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/?action=saveConfig")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "fallbackSearchUrl": "https://search.example.com/?q=%s",
+                            "fallbackSuggestionsUrl": format!("http://{addr}/fail?q=%s"),
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_fail.status(), StatusCode::OK);
+
+        let degraded = app
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=opensearchSuggest&q=doc")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(degraded.status(), StatusCode::OK);
+        let degraded_json: serde_json::Value =
+            serde_json::from_str(&body_text(degraded).await).unwrap();
+        assert_eq!(degraded_json, json!(["doc", ["docs"]]));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn config_api_validates_and_persists_fallback_suggestions_url() {
+        let (state, _dir) = test_state(false).await;
+        let app = build_router(state);
+        let cookie = make_jwt_cookie("golinks", "someSuperSecretValue");
+
+        // Reject missing %s
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/?action=saveConfig")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"fallbackSearchUrl":"","fallbackSuggestionsUrl":"https://suggest.example.com/?q=missing"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Accept valid URLs
+        let save_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/?action=saveConfig")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"fallbackSearchUrl":"https://search.example.com/?q=%s","fallbackSuggestionsUrl":"https://suggest.example.com/?q=%s"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_resp.status(), StatusCode::OK);
+        let saved: serde_json::Value = serde_json::from_str(&body_text(save_resp).await).unwrap();
+        assert_eq!(
+            saved,
+            json!({
+                "fallbackSearchUrl": "https://search.example.com/?q=%s",
+                "fallbackSuggestionsUrl": "https://suggest.example.com/?q=%s",
+            })
+        );
+
+        let get_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=getConfig")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let fetched: serde_json::Value = serde_json::from_str(&body_text(get_resp).await).unwrap();
+        assert_eq!(fetched, saved);
+    }
+
+    #[tokio::test]
+    async fn redirect_routes_static_link_with_parameters_to_fallback_when_configured() {
+        let (state, _dir) = test_state(false).await;
+        let app = build_router(state);
+        let cookie = make_jwt_cookie("golinks", "someSuperSecretValue");
+
+        // Without fallbackSearchUrl: static link with extra parameters still redirects to static link.
+        let no_fb = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/docs%20how%20to")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_fb.status(), StatusCode::FOUND);
+        assert_eq!(
+            no_fb
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://docs.example.com")
+        );
+
+        // Configure fallbackSearchUrl
+        let save_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/?action=saveConfig")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"fallbackSearchUrl":"https://search.example.com/?q=%s"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_resp.status(), StatusCode::OK);
+
+        // Static link + non-empty parameters -> fallback URL with full query.
+        let with_params = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/docs%20how%20to")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(with_params.status(), StatusCode::FOUND);
+        assert_eq!(
+            with_params
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://search.example.com/?q=docs+how+to")
+        );
+
+        // Static link without parameters -> still redirects to static link.
+        let no_params = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/docs")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_params.status(), StatusCode::FOUND);
+        assert_eq!(
+            no_params
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://docs.example.com")
+        );
+
+        // Static link with trailing space only -> still redirects to static link.
+        let trailing_space = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/docs%20")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(trailing_space.status(), StatusCode::FOUND);
+        assert_eq!(
+            trailing_space
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://docs.example.com")
+        );
+
+        // Parameterized link (%s) + parameters -> still uses the go-link with %s substituted.
+        let param_link = app
+            .oneshot(
+                Request::builder()
+                    .uri("/google%20rust")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(param_link.status(), StatusCode::FOUND);
+        assert_eq!(
+            param_link
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://www.google.com/search?q=rust")
+        );
     }
 }
