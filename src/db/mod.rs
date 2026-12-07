@@ -380,6 +380,121 @@ impl Database {
         Ok(row.map(user_from_row))
     }
 
+    /// Returns the user's non-empty `access_secret`, generating and persisting a unique
+    /// 64-character hex random token on first access (or if cleared to NULL/empty).
+    pub async fn ensure_user_access_secret(&self, user_id: i32) -> Result<String, DbError> {
+        let fetch_current = || async {
+            let row = match &self.backend {
+                Backend::Sqlite(pool) => {
+                    sqlx::query_scalar::<_, Option<String>>(
+                        "SELECT access_secret FROM users WHERE user_id = ?",
+                    )
+                    .bind(user_id)
+                    .fetch_optional(pool)
+                    .await?
+                }
+                Backend::Postgres(pool) => {
+                    sqlx::query_scalar::<_, Option<String>>(
+                        "SELECT access_secret FROM users WHERE user_id = $1",
+                    )
+                    .bind(user_id)
+                    .fetch_optional(pool)
+                    .await?
+                }
+            };
+            match row {
+                Some(Some(s)) if !s.trim().is_empty() => Ok(Some(s)),
+                Some(_) => Ok(None),
+                None => Err(DbError::Sqlx(sqlx::Error::RowNotFound)),
+            }
+        };
+
+        if let Some(existing) = fetch_current().await? {
+            return Ok(existing);
+        }
+
+        for _ in 0..5 {
+            let candidate = auth::generate_random_user_secret();
+            let update_res = match &self.backend {
+                Backend::Sqlite(pool) => {
+                    sqlx::query_scalar::<_, String>(
+                        "UPDATE users SET access_secret = ?, updated_on = CURRENT_TIMESTAMP \
+                         WHERE user_id = ? AND (access_secret IS NULL OR TRIM(access_secret) = '') \
+                         RETURNING access_secret",
+                    )
+                    .bind(&candidate)
+                    .bind(user_id)
+                    .fetch_optional(pool)
+                    .await
+                }
+                Backend::Postgres(pool) => {
+                    sqlx::query_scalar::<_, String>(
+                        "UPDATE users SET access_secret = $1, updated_on = CURRENT_TIMESTAMP \
+                         WHERE user_id = $2 AND (access_secret IS NULL OR TRIM(access_secret) = '') \
+                         RETURNING access_secret",
+                    )
+                    .bind(&candidate)
+                    .bind(user_id)
+                    .fetch_optional(pool)
+                    .await
+                }
+            };
+
+            match update_res {
+                Ok(Some(saved)) => return Ok(saved),
+                Ok(None) => {
+                    if let Some(existing) = fetch_current().await? {
+                        return Ok(existing);
+                    }
+                }
+                Err(sqlx::Error::Database(db_err)) if db_err.is_unique_violation() => continue,
+                Err(err) => return Err(DbError::Sqlx(err)),
+            }
+        }
+
+        Err(DbError::Migration(
+            "failed to generate unique access_secret after retries".to_string(),
+        ))
+    }
+
+    /// Fetches a user by unique `access_secret` using constant-time verification.
+    pub async fn get_user_by_access_secret(&self, secret: &str) -> Result<Option<User>, DbError> {
+        if secret.trim().is_empty() {
+            return Ok(None);
+        }
+        let row = match &self.backend {
+            Backend::Sqlite(pool) => {
+                sqlx::query_as::<_, (i32, String, String, Option<String>)>(
+                    "SELECT user_id, user_name, user_secret, access_secret FROM users WHERE access_secret = ?",
+                )
+                .bind(secret)
+                .fetch_optional(pool)
+                .await?
+            }
+            Backend::Postgres(pool) => {
+                sqlx::query_as::<_, (i32, String, String, Option<String>)>(
+                    "SELECT user_id, user_name, user_secret, access_secret FROM users WHERE access_secret = $1",
+                )
+                .bind(secret)
+                .fetch_optional(pool)
+                .await?
+            }
+        };
+
+        Ok(match row {
+            Some((user_id, user_name, user_secret, Some(stored)))
+                if auth::constant_time_eq(&stored, secret) =>
+            {
+                Some(User {
+                    user_id,
+                    user_name,
+                    user_secret,
+                })
+            }
+            _ => None,
+        })
+    }
+
     /// Lists all links and tags belonging to `user_id`, ordered alphabetically.
     pub async fn list_links(&self, user_id: i32) -> Result<LinksPayload, DbError> {
         let (link_rows, link_tag_rows, all_tags) = match &self.backend {
@@ -1796,6 +1911,86 @@ mod tests {
         assert_eq!(
             db.get_user_config(u1.user_id).await.unwrap(),
             cleared_suggestions
+        );
+    }
+
+    #[tokio::test]
+    async fn user_access_secret_generates_uniquely_handles_concurrency_and_rotates_when_cleared() {
+        let db = setup_memory_db().await;
+        let alice = db
+            .sync_user("alice", &derive_auth_token("alice-secret"))
+            .await
+            .expect("create alice");
+        let bob = db
+            .sync_user("bob", &derive_auth_token("bob-secret"))
+            .await
+            .expect("create bob");
+        let carol = db
+            .sync_user("carol", &derive_auth_token("carol-secret"))
+            .await
+            .expect("create carol");
+
+        let alice_secret = db
+            .ensure_user_access_secret(alice.user_id)
+            .await
+            .expect("generate alice access_secret");
+        assert_eq!(alice_secret.len(), 64);
+        assert!(alice_secret.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(
+            db.ensure_user_access_secret(alice.user_id).await.unwrap(),
+            alice_secret
+        );
+
+        let bob_secret = db
+            .ensure_user_access_secret(bob.user_id)
+            .await
+            .expect("generate bob access_secret");
+        assert_eq!(bob_secret.len(), 64);
+        assert_ne!(alice_secret, bob_secret);
+
+        let (c1, c2) = tokio::join!(
+            db.ensure_user_access_secret(carol.user_id),
+            db.ensure_user_access_secret(carol.user_id),
+        );
+        let c1 = c1.unwrap();
+        let c2 = c2.unwrap();
+        assert_eq!(c1.len(), 64);
+        assert_eq!(c1, c2);
+
+        assert_eq!(
+            db.get_user_by_access_secret(&alice_secret).await.unwrap(),
+            Some(alice.clone())
+        );
+        assert_eq!(
+            db.get_user_by_access_secret(&bob_secret).await.unwrap(),
+            Some(bob.clone())
+        );
+        assert_eq!(db.get_user_by_access_secret("").await.unwrap(), None);
+        assert_eq!(db.get_user_by_access_secret("   ").await.unwrap(), None);
+        assert_eq!(
+            db.get_user_by_access_secret("unknown-secret").await.unwrap(),
+            None
+        );
+
+        // Clearing access_secret to NULL or '' causes regeneration and invalidates the old token.
+        sqlx::query("UPDATE users SET access_secret = NULL WHERE user_id = ?")
+            .bind(alice.user_id)
+            .execute(db.sqlite_pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_user_by_access_secret(&alice_secret).await.unwrap(),
+            None
+        );
+        let rotated = db
+            .ensure_user_access_secret(alice.user_id)
+            .await
+            .expect("rotate alice access_secret");
+        assert_eq!(rotated.len(), 64);
+        assert_ne!(rotated, alice_secret);
+        assert_eq!(
+            db.get_user_by_access_secret(&rotated).await.unwrap(),
+            Some(alice)
         );
     }
 }

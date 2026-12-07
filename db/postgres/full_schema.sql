@@ -11,9 +11,12 @@ CREATE TABLE IF NOT EXISTS golinks.users (
     user_id SERIAL PRIMARY KEY,
     user_name VARCHAR(255) NOT NULL UNIQUE,
     user_secret VARCHAR(64) NOT NULL,
+    access_secret VARCHAR(64),
     created_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_access_secret_unique ON golinks.users(access_secret);
 
 CREATE TABLE IF NOT EXISTS golinks.links (
     link_id SERIAL PRIMARY KEY,
