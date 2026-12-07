@@ -1,6 +1,7 @@
 mod auth;
 mod db;
 mod oidc;
+mod opensearch;
 mod similarity;
 
 use std::collections::BTreeSet;
