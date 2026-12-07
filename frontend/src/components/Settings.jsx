@@ -2,28 +2,28 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { getConfig, saveConfig, UnauthorizedError } from '../api.js';
 
-const MAX_FALLBACK_URL_CHARS = 512;
+const MAX_TEMPLATE_URL_CHARS = 512;
 
-function validateFallbackSearchUrl(raw) {
+function validateTemplateUrl(raw, label) {
   const trimmed = raw.trim();
   if (!trimmed) {
     return null;
   }
-  if ([...trimmed].length > MAX_FALLBACK_URL_CHARS) {
-    return 'Fallback search URL must be at most 512 characters.';
+  if ([...trimmed].length > MAX_TEMPLATE_URL_CHARS) {
+    return `${label} must be at most 512 characters.`;
   }
   if (!trimmed.includes('%s')) {
-    return "Fallback search URL must contain '%s'.";
+    return `${label} must contain '%s'.`;
   }
   if (!/^[\x21-\x7e]+$/.test(trimmed)) {
-    return 'Fallback search URL must be a valid http:// or https:// URL without spaces or control characters.';
+    return `${label} must be a valid http:// or https:// URL without spaces or control characters.`;
   }
   if (
     !(trimmed.startsWith('http://') || trimmed.startsWith('https://')) ||
     trimmed.startsWith('http:///') ||
     trimmed.startsWith('https:///')
   ) {
-    return 'Fallback search URL must be a valid http:// or https:// URL.';
+    return `${label} must be a valid http:// or https:// URL.`;
   }
   try {
     const parsed = new URL(trimmed);
@@ -31,10 +31,10 @@ function validateFallbackSearchUrl(raw) {
       (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
       !parsed.hostname
     ) {
-      return 'Fallback search URL must be a valid http:// or https:// URL.';
+      return `${label} must be a valid http:// or https:// URL.`;
     }
   } catch {
-    return 'Fallback search URL must be a valid http:// or https:// URL.';
+    return `${label} must be a valid http:// or https:// URL.`;
   }
   return null;
 }
@@ -42,6 +42,7 @@ function validateFallbackSearchUrl(raw) {
 export default function Settings({ onUnauthorized }) {
   const navigate = useNavigate();
   const [fallbackSearchUrl, setFallbackSearchUrl] = useState('');
+  const [fallbackSuggestionsUrl, setFallbackSuggestionsUrl] = useState('');
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -54,6 +55,7 @@ export default function Settings({ onUnauthorized }) {
     try {
       const cfg = await getConfig();
       setFallbackSearchUrl(cfg.fallbackSearchUrl || '');
+      setFallbackSuggestionsUrl(cfg.fallbackSuggestionsUrl || '');
       setError('');
     } catch (err) {
       if (err instanceof UnauthorizedError) {
@@ -74,9 +76,21 @@ export default function Settings({ onUnauthorized }) {
     e.preventDefault();
     setSavedNotice('');
 
-    const validationError = validateFallbackSearchUrl(fallbackSearchUrl);
-    if (validationError) {
-      setError(validationError);
+    const searchValidationError = validateTemplateUrl(
+      fallbackSearchUrl,
+      'Fallback search URL'
+    );
+    if (searchValidationError) {
+      setError(searchValidationError);
+      return;
+    }
+
+    const suggestionsValidationError = validateTemplateUrl(
+      fallbackSuggestionsUrl,
+      'Fallback suggestions URL'
+    );
+    if (suggestionsValidationError) {
+      setError(suggestionsValidationError);
       return;
     }
 
@@ -85,8 +99,10 @@ export default function Settings({ onUnauthorized }) {
     try {
       const updated = await saveConfig({
         fallbackSearchUrl: fallbackSearchUrl.trim(),
+        fallbackSuggestionsUrl: fallbackSuggestionsUrl.trim(),
       });
       setFallbackSearchUrl(updated.fallbackSearchUrl || '');
+      setFallbackSuggestionsUrl(updated.fallbackSuggestionsUrl || '');
       setSavedNotice('Settings saved.');
     } catch (err) {
       if (err instanceof UnauthorizedError) {
@@ -148,7 +164,7 @@ export default function Settings({ onUnauthorized }) {
                   id="fallback-search-url"
                   type="text"
                   placeholder="https://search.example.com/?q=%s"
-                  maxLength={MAX_FALLBACK_URL_CHARS}
+                  maxLength={MAX_TEMPLATE_URL_CHARS}
                   autoFocus
                   value={fallbackSearchUrl}
                   onChange={(e) => {
@@ -158,11 +174,36 @@ export default function Settings({ onUnauthorized }) {
                   disabled={busy}
                 />
                 <span className="hint">
-                  Optional. When set, unmatched go-links redirect here with{' '}
-                  <code>%s</code> replaced by your entire query, allowing{' '}
+                  Optional. When set, unmatched go-links (and static links
+                  without <code>%s</code> given extra parameters) redirect here
+                  with <code>%s</code> replaced by your entire query, allowing{' '}
                   <code>golinks</code> to act as your browser&apos;s default
                   search engine. Leave empty to open the create-link page on
                   misses.
+                </span>
+              </div>
+
+              <div className="field">
+                <label htmlFor="fallback-suggestions-url">
+                  Fallback Suggestions URL
+                </label>
+                <input
+                  id="fallback-suggestions-url"
+                  type="text"
+                  placeholder="https://suggestqueries.google.com/complete/search?client=firefox&q=%s"
+                  maxLength={MAX_TEMPLATE_URL_CHARS}
+                  value={fallbackSuggestionsUrl}
+                  onChange={(e) => {
+                    setFallbackSuggestionsUrl(e.target.value);
+                    if (savedNotice) setSavedNotice('');
+                  }}
+                  disabled={busy}
+                />
+                <span className="hint">
+                  Optional. OpenSearch JSON suggestions endpoint (with{' '}
+                  <code>%s</code>) blended with your go-link keywords in the
+                  browser address bar. Leave empty to suggest only your go-link
+                  keywords.
                 </span>
               </div>
 

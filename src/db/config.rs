@@ -79,6 +79,7 @@ pub struct AppConfig {
     pub auth: AuthConfig,
     pub session_ttl_days: u64,
     pub db: DbConfig,
+    pub public_url: Option<String>,
 }
 
 impl AppConfig {
@@ -213,12 +214,47 @@ impl AppConfig {
             }
         };
 
+        let public_url = parse_optional_public_url(&lookup, "GOLINKS_PUBLIC_URL")?;
+
         Ok(Self {
             auth,
             session_ttl_days,
             db,
+            public_url,
         })
     }
+}
+
+fn parse_optional_public_url<F>(lookup: &F, key: &str) -> Result<Option<String>, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(raw) = lookup(key) else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        || trimmed.starts_with("http:///")
+        || trimmed.starts_with("https:///")
+    {
+        return Err(format!("{key} must start with http:// or https://"));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| format!("{key} must be a valid http:// or https:// URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.has_host()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || (parsed.path() != "/" && !parsed.path().is_empty())
+    {
+        return Err(format!(
+            "{key} must be a valid origin URL (http:// or https:// with host and no path/query)"
+        ));
+    }
+    Ok(Some(trimmed.trim_end_matches('/').to_string()))
 }
 
 fn require_http_url<F>(lookup: &F, key: &str) -> Result<String, String>
@@ -536,6 +572,45 @@ mod tests {
             ];
             vars.retain(|(k, _)| *k != missing);
             assert!(parse(&vars).is_err(), "expected error when {missing} is missing");
+        }
+    }
+
+    #[test]
+    fn public_url_parses_optional_http_url_and_strips_trailing_slash() {
+        let cfg = parse(&[("GOLINKS_USER_SECRET_KEY", "ok")]).unwrap();
+        assert_eq!(cfg.public_url, None);
+
+        let empty_cfg = parse(&[
+            ("GOLINKS_USER_SECRET_KEY", "ok"),
+            ("GOLINKS_PUBLIC_URL", "   "),
+        ])
+        .unwrap();
+        assert_eq!(empty_cfg.public_url, None);
+
+        let valid_cfg = parse(&[
+            ("GOLINKS_USER_SECRET_KEY", "ok"),
+            ("GOLINKS_PUBLIC_URL", " https://go.example.com/ "),
+        ])
+        .unwrap();
+        assert_eq!(
+            valid_cfg.public_url.as_deref(),
+            Some("https://go.example.com")
+        );
+
+        for invalid in [
+            "ftp://go.example.com",
+            "not-a-url",
+            "https:///missing-host",
+            "https://go.example.com/path?query=1",
+        ] {
+            assert!(
+                parse(&[
+                    ("GOLINKS_USER_SECRET_KEY", "ok"),
+                    ("GOLINKS_PUBLIC_URL", invalid),
+                ])
+                .is_err(),
+                "expected error for GOLINKS_PUBLIC_URL={invalid}"
+            );
         }
     }
 }

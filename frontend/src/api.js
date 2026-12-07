@@ -122,15 +122,22 @@ export async function getConfig() {
   return {
     fallbackSearchUrl:
       typeof data.fallbackSearchUrl === 'string' ? data.fallbackSearchUrl : '',
+    fallbackSuggestionsUrl:
+      typeof data.fallbackSuggestionsUrl === 'string'
+        ? data.fallbackSuggestionsUrl
+        : '',
   };
 }
 
-export async function saveConfig({ fallbackSearchUrl }) {
+export async function saveConfig({
+  fallbackSearchUrl,
+  fallbackSuggestionsUrl = '',
+}) {
   const resp = await fetch('/?action=saveConfig', {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ fallbackSearchUrl }),
+    body: JSON.stringify({ fallbackSearchUrl, fallbackSuggestionsUrl }),
   });
   const data = await parseJsonSafe(resp);
   if (resp.status === 401) {
@@ -142,5 +149,9 @@ export async function saveConfig({ fallbackSearchUrl }) {
   return {
     fallbackSearchUrl:
       typeof data.fallbackSearchUrl === 'string' ? data.fallbackSearchUrl : '',
+    fallbackSuggestionsUrl:
+      typeof data.fallbackSuggestionsUrl === 'string'
+        ? data.fallbackSuggestionsUrl
+        : '',
   };
 }

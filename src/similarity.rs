@@ -131,6 +131,68 @@ pub fn rank_suggestions(
     scored.into_iter().map(|(_, _, item)| item).collect()
 }
 
+/// Ranks candidate `(key, target)` pairs for address-bar autocomplete, returning at most `limit`
+/// keywords ordered by: exact match, prefix match, then substring/fuzzy similarity.
+pub fn rank_autocomplete_keywords(
+    query: &str,
+    candidates: Vec<(String, String)>,
+    limit: usize,
+) -> Vec<String> {
+    let trimmed = query.trim();
+    let q = trimmed.to_lowercase();
+    if q.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let q_len = q.chars().count();
+
+    let mut scored: Vec<(f64, usize, String)> = Vec::new();
+    for (key, _target) in candidates {
+        let cand = key.to_lowercase();
+        let cand_len = cand.chars().count();
+        let max_len = q_len.max(cand_len);
+        let min_len = q_len.min(cand_len);
+        if max_len == 0 {
+            continue;
+        }
+
+        let dist = damerau_levenshtein(&q, &cand);
+        let score = if cand == q {
+            2.0
+        } else if cand.starts_with(&q) {
+            1.0 + (min_len as f64 / max_len as f64)
+        } else {
+            let edit_sim = 1.0 - (dist as f64 / max_len as f64);
+            let is_prefix = q.starts_with(&cand);
+            let is_substring = cand.contains(&q) || (cand_len >= 2 && q.contains(&cand));
+            let ratio = min_len as f64 / max_len as f64;
+            let partial_score = if is_prefix {
+                0.85 + 0.14 * ratio
+            } else if is_substring {
+                0.72 + 0.12 * ratio
+            } else {
+                0.0
+            };
+
+            if q_len == 1 && !is_prefix && !is_substring {
+                continue;
+            }
+            partial_score.max(edit_sim)
+        };
+
+        if score >= MIN_SIMILARITY_SCORE {
+            scored.push((score, dist, key));
+        }
+    }
+
+    scored.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    scored.truncate(limit);
+    scored.into_iter().map(|(_, _, key)| key).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,5 +249,26 @@ mod tests {
         // Completely unrelated query returns empty
         let none = rank_suggestions("zzzzqqq", candidates, 3);
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn rank_autocomplete_keywords_prioritizes_exact_then_prefix_then_fuzzy() {
+        let candidates = vec![
+            ("dcos".into(), "https://example.com/dcos".into()),
+            ("docs/api".into(), "https://example.com/docs-api".into()),
+            ("docs".into(), "https://example.com/docs".into()),
+            ("api-docs".into(), "https://example.com/api-docs".into()),
+            ("notes".into(), "https://example.com/notes".into()),
+        ];
+
+        let ranked = rank_autocomplete_keywords("docs", candidates.clone(), 3);
+        assert_eq!(ranked, vec!["docs", "docs/api", "api-docs"]);
+
+        let prefix = rank_autocomplete_keywords("doc", candidates.clone(), 5);
+        assert_eq!(prefix[0], "docs");
+        assert_eq!(prefix[1], "docs/api");
+        assert!(!prefix.iter().any(|k| k == "notes"));
+
+        assert!(rank_autocomplete_keywords("zzzzqqq", candidates, 5).is_empty());
     }
 }

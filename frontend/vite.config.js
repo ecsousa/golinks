@@ -2,8 +2,31 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { viteSingleFile } from 'vite-plugin-singlefile';
 
+function opensearchLinkPlugin() {
+  return {
+    name: 'inject-opensearch-link',
+    transformIndexHtml: {
+      order: 'post',
+      handler() {
+        return [
+          {
+            tag: 'link',
+            attrs: {
+              rel: 'search',
+              type: 'application/opensearchdescription+xml',
+              title: 'Golinks',
+              href: '/?action=opensearch',
+            },
+            injectTo: 'head',
+          },
+        ];
+      },
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), viteSingleFile()],
+  plugins: [react(), viteSingleFile(), opensearchLinkPlugin()],
   server: {
     port: 3000,
     proxy: {
