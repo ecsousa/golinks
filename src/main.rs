@@ -715,7 +715,7 @@ async fn handle_root_post(
 
             match state
                 .db
-                .save_user_config(user.user_id, validated.as_deref())
+                .save_user_config(user.user_id, validated.as_deref(), None)
                 .await
             {
                 Ok(cfg) => {
@@ -3039,7 +3039,11 @@ mod tests {
 
         state
             .db
-            .save_user_config(alice.user_id, Some("https://alice-search.example.com/?q=%s"))
+            .save_user_config(
+                alice.user_id,
+                Some("https://alice-search.example.com/?q=%s"),
+                None,
+            )
             .await
             .unwrap();
 

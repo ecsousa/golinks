@@ -51,5 +51,6 @@ CREATE INDEX IF NOT EXISTS idx_link_grams_user_gram ON link_grams(user_id, gram)
 CREATE TABLE IF NOT EXISTS user_config (
     user_id INTEGER PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
     fallback_search_url VARCHAR(512),
+    fallback_suggestions_url VARCHAR(512),
     updated_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
