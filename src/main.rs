@@ -131,6 +131,7 @@ struct RootQuery {
     action: Option<String>,
     keyword: Option<String>,
     q: Option<String>,
+    s: Option<String>,
     code: Option<String>,
     state: Option<String>,
     error: Option<String>,
@@ -295,6 +296,39 @@ async fn authenticate_session(
         }
     }
     Ok(None)
+}
+
+/// Resolves a user from a per-user OpenSearch `access_secret` query parameter (`s`).
+/// Enforces `active_user_id` in single-user mode and returns `None` on empty/unknown secrets.
+async fn authenticate_access_secret(state: &AppState, raw_secret: &str) -> Option<User> {
+    let secret = raw_secret.trim();
+    if secret.is_empty() {
+        return None;
+    }
+    let user = match state.db.get_user_by_access_secret(secret).await {
+        Ok(Some(u)) => u,
+        Ok(None) => return None,
+        Err(err) => {
+            eprintln!("Database error looking up access_secret: {err}");
+            return None;
+        }
+    };
+    if let AuthMode::SingleUser { active_user_id } = state.auth_mode {
+        if user.user_id != active_user_id {
+            return None;
+        }
+    }
+    Some(user)
+}
+
+async fn render_authenticated_ui_html(state: &AppState, user_id: i32) -> String {
+    match state.db.ensure_user_access_secret(user_id).await {
+        Ok(secret) => opensearch::inject_opensearch_access_secret(&state.ui_html, &secret),
+        Err(err) => {
+            eprintln!("Database error ensuring user access_secret: {err}");
+            state.ui_html.as_str().to_string()
+        }
+    }
 }
 
 async fn redirect_to_oidc_login(
@@ -504,9 +538,9 @@ async fn handle_root_get(
                     return handle_oidc_callback(&state, oidc, &headers, &query).await;
                 }
                 match authenticate_session(&state, &headers).await {
-                    Ok(Some((_user, refreshed_cookie))) => {
-                        let resp =
-                            (StatusCode::OK, Html(state.ui_html.as_str().to_string())).into_response();
+                    Ok(Some((user, refreshed_cookie))) => {
+                        let html = render_authenticated_ui_html(&state, user.user_id).await;
+                        let resp = (StatusCode::OK, Html(html)).into_response();
                         with_set_cookie(resp, refreshed_cookie)
                     }
                     Ok(None) => {
@@ -516,11 +550,13 @@ async fn handle_root_get(
                     Err(resp) => resp,
                 }
             } else {
-                let resp =
-                    (StatusCode::OK, Html(state.ui_html.as_str().to_string())).into_response();
                 match authenticate_session(&state, &headers).await {
-                    Ok(Some((_user, refreshed_cookie))) => with_set_cookie(resp, refreshed_cookie),
-                    _ => resp,
+                    Ok(Some((user, refreshed_cookie))) => {
+                        let html = render_authenticated_ui_html(&state, user.user_id).await;
+                        let resp = (StatusCode::OK, Html(html)).into_response();
+                        with_set_cookie(resp, refreshed_cookie)
+                    }
+                    _ => (StatusCode::OK, Html(state.ui_html.as_str().to_string())).into_response(),
                 }
             }
         }
@@ -600,8 +636,30 @@ async fn handle_root_get(
                 &headers,
                 state.secure_cookie,
             );
-            let xml = opensearch::render_opensearch_xml(&origin, state.favicon.content_type);
-            (
+            let (access_secret, refreshed_cookie) = if let Some(raw_s) = query.s.as_deref() {
+                let valid = authenticate_access_secret(&state, raw_s)
+                    .await
+                    .map(|_| raw_s.trim().to_string());
+                (valid, None)
+            } else if let Ok(Some((user, cookie))) = authenticate_session(&state, &headers).await {
+                let secret = match state.db.ensure_user_access_secret(user.user_id).await {
+                    Ok(s) => Some(s),
+                    Err(err) => {
+                        eprintln!("Database error ensuring user access_secret: {err}");
+                        None
+                    }
+                };
+                (secret, Some(cookie))
+            } else {
+                (None, None)
+            };
+
+            let xml = opensearch::render_opensearch_xml(
+                &origin,
+                state.favicon.content_type,
+                access_secret.as_deref(),
+            );
+            let resp = (
                 StatusCode::OK,
                 [(
                     header::CONTENT_TYPE,
@@ -609,7 +667,11 @@ async fn handle_root_get(
                 )],
                 xml,
             )
-                .into_response()
+                .into_response();
+            match refreshed_cookie {
+                Some(cookie) => with_set_cookie(resp, cookie),
+                None => resp,
+            }
         }
         Some("opensearchSuggest") => {
             let raw_q = query.q.as_deref().unwrap_or("");
@@ -628,13 +690,25 @@ async fn handle_root_get(
                     .into_response()
             };
 
-            let (user, refreshed_cookie) = match authenticate_session(&state, &headers).await {
-                Ok(Some(auth_res)) => auth_res,
-                Ok(None) | Err(_) => return make_suggest_resp(Vec::new()),
+            let (user, refreshed_cookie) = if let Some(raw_s) = query.s.as_deref() {
+                match authenticate_access_secret(&state, raw_s).await {
+                    Some(user) => (user, None),
+                    None => return make_suggest_resp(Vec::new()),
+                }
+            } else {
+                match authenticate_session(&state, &headers).await {
+                    Ok(Some((user, cookie))) => (user, Some(cookie)),
+                    Ok(None) | Err(_) => return make_suggest_resp(Vec::new()),
+                }
+            };
+
+            let finish = |resp: Response| match refreshed_cookie {
+                Some(cookie) => with_set_cookie(resp, cookie),
+                None => resp,
             };
 
             if trimmed_q.is_empty() {
-                return with_set_cookie(make_suggest_resp(Vec::new()), refreshed_cookie);
+                return finish(make_suggest_resp(Vec::new()));
             }
 
             let user_cfg = state
@@ -691,7 +765,7 @@ async fn handle_root_get(
                 }
             };
 
-            with_set_cookie(make_suggest_resp(suggestions), refreshed_cookie)
+            finish(make_suggest_resp(suggestions))
         }
         Some(_) => json_error(StatusCode::BAD_REQUEST, "Unknown action"),
     }
@@ -3753,5 +3827,294 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("https://www.google.com/search?q=rust")
         );
+    }
+
+    #[tokio::test]
+    async fn root_html_injects_access_secret_only_when_authenticated() {
+        let (mut state, _dir) = test_state(false).await;
+        state.ui_html = Arc::new(
+            r#"<!DOCTYPE html><html><head><link rel="search" type="application/opensearchdescription+xml" title="Golinks" href="/?action=opensearch"></head><body>UI</body></html>"#
+                .to_string(),
+        );
+        let app = build_router(state.clone());
+
+        // Unauthenticated GET / must NOT leak access_secret.
+        let unauth = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::OK);
+        let unauth_html = body_text(unauth).await;
+        assert!(unauth_html.contains(r#"href="/?action=opensearch""#));
+        assert!(!unauth_html.contains("&amp;s="));
+
+        // Authenticated GET / generates and injects access_secret consistently across reloads.
+        let cookie = make_jwt_cookie("golinks", "someSuperSecretValue");
+        let authed1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed1.status(), StatusCode::OK);
+        let html1 = body_text(authed1).await;
+        let user = state.db.get_user_by_name("golinks").await.unwrap().unwrap();
+        let secret = state
+            .db
+            .ensure_user_access_secret(user.user_id)
+            .await
+            .unwrap();
+        assert_eq!(secret.len(), 64);
+        assert!(html1.contains(&format!(r#"href="/?action=opensearch&amp;s={secret}""#)));
+
+        let authed2 = app
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed2.status(), StatusCode::OK);
+        let html2 = body_text(authed2).await;
+        assert!(html2.contains(&format!(r#"href="/?action=opensearch&amp;s={secret}""#)));
+    }
+
+    #[tokio::test]
+    async fn opensearch_xml_embeds_validated_access_secret_from_query_or_cookie_and_ignores_invalid(
+    ) {
+        let (state, _dir) = test_state(true).await;
+        let user = state.db.get_user_by_name("golinks").await.unwrap().unwrap();
+        let secret = state
+            .db
+            .ensure_user_access_secret(user.user_id)
+            .await
+            .unwrap();
+        let app = build_router(state);
+
+        // Unauthenticated with valid ?s= embeds &amp;s=<secret> in the suggestion template.
+        let by_param = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/?action=opensearch&s={secret}"))
+                    .header("x-forwarded-proto", "https")
+                    .header("x-forwarded-host", "go.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_param.status(), StatusCode::OK);
+        let xml_param = body_text(by_param).await;
+        assert!(xml_param.contains(&format!(
+            "template=\"https://go.example.com/?action=opensearchSuggest&amp;q={{searchTerms}}&amp;s={secret}\""
+        )));
+
+        // Hostile / invalid ?s= is rejected and omitted from XML.
+        let hostile = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=opensearch&s=evil%22%3E%3Cscript%3E")
+                    .header("x-forwarded-proto", "https")
+                    .header("x-forwarded-host", "go.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hostile.status(), StatusCode::OK);
+        let xml_hostile = body_text(hostile).await;
+        assert!(!xml_hostile.contains("&amp;s="));
+        assert!(!xml_hostile.contains("evil"));
+
+        // Authenticated via cookie without ?s= also embeds &amp;s=<secret>.
+        let cookie = make_jwt_cookie("golinks", "someSuperSecretValue");
+        let by_cookie = app
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=opensearch")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-forwarded-proto", "https")
+                    .header("x-forwarded-host", "go.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_cookie.status(), StatusCode::OK);
+        assert!(by_cookie.headers().get(header::SET_COOKIE).is_some());
+        let xml_cookie = body_text(by_cookie).await;
+        assert!(xml_cookie.contains(&format!(
+            "template=\"https://go.example.com/?action=opensearchSuggest&amp;q={{searchTerms}}&amp;s={secret}\""
+        )));
+    }
+
+    #[tokio::test]
+    async fn opensearch_suggest_authenticates_via_access_secret_without_cookies_and_scopes_strictly(
+    ) {
+        let (state, _dir) = test_state(false).await;
+        let user = state.db.get_user_by_name("golinks").await.unwrap().unwrap();
+        let secret = state
+            .db
+            .ensure_user_access_secret(user.user_id)
+            .await
+            .unwrap();
+        let app = build_router(state);
+        let cookie = make_jwt_cookie("golinks", "someSuperSecretValue");
+
+        // Cookie-less request with valid ?s= returns suggestions and sets NO Set-Cookie.
+        let by_secret = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/?action=opensearchSuggest&q=doc&s={secret}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_secret.status(), StatusCode::OK);
+        assert!(by_secret.headers().get(header::SET_COOKIE).is_none());
+        let body: serde_json::Value = serde_json::from_str(&body_text(by_secret).await).unwrap();
+        assert_eq!(body, json!(["doc", ["docs"]]));
+
+        // Explicit invalid ?s= does NOT fall back to cookies and sets NO Set-Cookie.
+        let wrong_secret = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=opensearchSuggest&q=doc&s=wrong")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_secret.status(), StatusCode::OK);
+        assert!(wrong_secret.headers().get(header::SET_COOKIE).is_none());
+        let wrong_body: serde_json::Value =
+            serde_json::from_str(&body_text(wrong_secret).await).unwrap();
+        assert_eq!(wrong_body, json!(["doc", []]));
+
+        // Privilege escalation checks: ?s= must NOT authenticate getLinks, getConfig, or /docs.
+        let links_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/?action=getLinks&s={secret}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(links_resp.status(), StatusCode::UNAUTHORIZED);
+
+        let cfg_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/?action=getConfig&s={secret}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cfg_resp.status(), StatusCode::UNAUTHORIZED);
+
+        let redir_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/docs?s={secret}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(redir_resp.status(), StatusCode::FOUND);
+        assert!(
+            redir_resp
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .starts_with("/?next=")
+        );
+    }
+
+    #[tokio::test]
+    async fn oidc_opensearch_access_secret_isolates_users() {
+        let (state, _server, _dir) = oidc_test_state().await;
+        let alice = state
+            .db
+            .get_or_create_user("alice", &auth::generate_random_user_secret())
+            .await
+            .unwrap();
+        let bob = state
+            .db
+            .get_or_create_user("bob", &auth::generate_random_user_secret())
+            .await
+            .unwrap();
+        state
+            .db
+            .save_link(alice.user_id, None, "alpha", "https://alpha.example.com", &[])
+            .await
+            .unwrap();
+        state
+            .db
+            .save_link(bob.user_id, None, "almanac", "https://almanac.example.com", &[])
+            .await
+            .unwrap();
+
+        let alice_s = state
+            .db
+            .ensure_user_access_secret(alice.user_id)
+            .await
+            .unwrap();
+        let bob_s = state
+            .db
+            .ensure_user_access_secret(bob.user_id)
+            .await
+            .unwrap();
+
+        let app = build_router(state);
+
+        let alice_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/?action=opensearchSuggest&q=al&s={alice_s}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alice_resp.status(), StatusCode::OK);
+        let alice_json: serde_json::Value =
+            serde_json::from_str(&body_text(alice_resp).await).unwrap();
+        assert_eq!(alice_json, json!(["al", ["alpha"]]));
+
+        let bob_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/?action=opensearchSuggest&q=al&s={bob_s}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bob_resp.status(), StatusCode::OK);
+        let bob_json: serde_json::Value =
+            serde_json::from_str(&body_text(bob_resp).await).unwrap();
+        assert_eq!(bob_json, json!(["al", ["almanac"]]));
     }
 }
