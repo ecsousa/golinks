@@ -108,7 +108,7 @@ Any standards-compliant OIDC provider (Keycloak, Authelia, Pocket ID, Okta, Goog
 2. Add a new site search:
    - **Name:** `Golinks`
    - **Shortcut:** `go`
-   - **URL:** `https://go.example.com/%s`
+   - **URL:** `https://go.example.com/%s` *(or `https://go.example.com/?action=search&q=%s`, which OpenSearch auto-discovery uses)*
 3. Type in the address bar:
    - `go docs` → `https://docs.example.com`
    - `go google use curl/wget` → `https://www.google.com/search?q=use+curl%2Fwget`
