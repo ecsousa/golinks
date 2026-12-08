@@ -323,7 +323,7 @@ async fn authenticate_access_secret(state: &AppState, raw_secret: &str) -> Optio
 
 async fn render_authenticated_ui_html(state: &AppState, user_id: i32) -> String {
     match state.db.ensure_user_access_secret(user_id).await {
-        Ok(secret) => opensearch::inject_opensearch_access_secret(&state.ui_html, &secret),
+        Ok(secret) => opensearch::inject_opensearch_discovery_url(&state.ui_html, "", Some(&secret)),
         Err(err) => {
             eprintln!("Database error ensuring user access_secret: {err}");
             state.ui_html.as_str().to_string()
