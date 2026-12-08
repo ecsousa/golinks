@@ -5,7 +5,7 @@ mod opensearch;
 mod similarity;
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
@@ -25,7 +25,8 @@ use crate::db::config::{AppConfig, AuthConfig, DbConfig};
 use crate::db::{Database, User};
 use crate::oidc::{OidcError, OidcService, build_clear_state_cookie, sanitize_next_path};
 
-const DEFAULT_FAVICON_BYTES: &[u8] = include_bytes!("../assets/favicon.ico");
+const DEFAULT_FAVICON_ICO_BYTES: &[u8] = include_bytes!("../assets/favicon.ico");
+const DEFAULT_FAVICON_PNG_BYTES: &[u8] = include_bytes!("../assets/favicon.png");
 const MAX_LINK_KEY_CHARS: usize = 32;
 const MAX_LINK_TARGET_CHARS: usize = 512;
 const MAX_TAG_CHARS: usize = 32;
@@ -42,12 +43,6 @@ const FALLBACK_UI_HTML: &str = r#"<!DOCTYPE html>
 <head><meta charset="utf-8"><title>Golinks</title><link rel="search" type="application/opensearchdescription+xml" title="Golinks" href="/?action=opensearch"></head>
 <body><p>Frontend bundle not found. Build <code>frontend/</code> and place <code>index.html</code> in <code>public/</code> or <code>frontend/dist/</code>.</p></body>
 </html>"#;
-
-#[derive(Clone)]
-pub struct FaviconData {
-    pub bytes: Bytes,
-    pub content_type: &'static str,
-}
 
 #[derive(Clone)]
 pub enum AuthMode {
@@ -116,7 +111,6 @@ pub struct AppState {
     pub verbose: bool,
     pub public_url: Option<String>,
     pub http_client: reqwest::Client,
-    pub favicon: FaviconData,
     pub ui_html: Arc<String>,
 }
 
@@ -725,11 +719,7 @@ async fn handle_root_get(
                 (None, None)
             };
 
-            let xml = opensearch::render_opensearch_xml(
-                &origin,
-                state.favicon.content_type,
-                access_secret.as_deref(),
-            );
+            let xml = opensearch::render_opensearch_xml(&origin, access_secret.as_deref());
             let resp = (
                 StatusCode::OK,
                 [(
@@ -1188,11 +1178,20 @@ fn split_link_and_rest(trimmed: &str) -> (&str, &str) {
     }
 }
 
-async fn handle_favicon(State(state): State<AppState>) -> Response {
+async fn handle_favicon_ico() -> Response {
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, state.favicon.content_type)],
-        state.favicon.bytes.clone(),
+        [(header::CONTENT_TYPE, "image/x-icon")],
+        Bytes::from_static(DEFAULT_FAVICON_ICO_BYTES),
+    )
+        .into_response()
+}
+
+async fn handle_favicon_png() -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "image/png")],
+        Bytes::from_static(DEFAULT_FAVICON_PNG_BYTES),
     )
         .into_response()
 }
@@ -1200,7 +1199,8 @@ async fn handle_favicon(State(state): State<AppState>) -> Response {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(handle_root_get).post(handle_root_post))
-        .route("/favicon.ico", get(handle_favicon))
+        .route("/favicon.ico", get(handle_favicon_ico))
+        .route("/favicon.png", get(handle_favicon_png))
         .fallback(get(handle_redirect))
         .layer(middleware::from_fn(add_security_headers))
         .with_state(state)
@@ -1214,45 +1214,6 @@ fn parse_bool_env(name: &str, default: bool) -> bool {
         ),
         Err(_) => default,
     }
-}
-
-fn favicon_content_type(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(|ext| ext.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("ico") => "image/x-icon",
-        Some("png") => "image/png",
-        Some("svg") => "image/svg+xml",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        Some("gif") => "image/gif",
-        _ => "image/x-icon",
-    }
-}
-
-fn default_favicon() -> FaviconData {
-    FaviconData {
-        bytes: Bytes::from_static(DEFAULT_FAVICON_BYTES),
-        content_type: "image/x-icon",
-    }
-}
-
-fn load_favicon_from_env() -> Result<FaviconData, String> {
-    let path = match std::env::var("FAVICON_FILE") {
-        Ok(val) if !val.trim().is_empty() => PathBuf::from(val),
-        _ => return Ok(default_favicon()),
-    };
-
-    let bytes = std::fs::read(&path)
-        .map_err(|err| format!("failed to read FAVICON_FILE {}: {err}", path.display()))?;
-
-    Ok(FaviconData {
-        bytes: Bytes::from(bytes),
-        content_type: favicon_content_type(&path),
-    })
 }
 
 fn load_ui_html() -> Arc<String> {
@@ -1345,13 +1306,6 @@ async fn main() {
     let session_ttl_secs = app_cfg.session_ttl_days.saturating_mul(86_400);
     let addr = std::env::var("GOLINKS_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
     let secure_cookie = parse_bool_env("GOLINKS_SECURE_COOKIE", true);
-    let favicon = match load_favicon_from_env() {
-        Ok(fav) => fav,
-        Err(err) => {
-            eprintln!("Startup failed: {err}");
-            std::process::exit(1);
-        }
-    };
     let ui_html = load_ui_html();
 
     let db_desc = match &app_cfg.db {
@@ -1372,7 +1326,6 @@ async fn main() {
         verbose: cli.verbose,
         public_url: app_cfg.public_url,
         http_client: opensearch::build_http_client(),
-        favicon,
         ui_html,
     };
 
@@ -1473,7 +1426,6 @@ mod tests {
             verbose: false,
             public_url: None,
             http_client: opensearch::build_http_client(),
-            favicon: default_favicon(),
             ui_html: Arc::new("<!DOCTYPE html><html><body>UI</body></html>".to_string()),
         };
         (state, dir)
@@ -2179,7 +2131,6 @@ mod tests {
             verbose: false,
             public_url: None,
             http_client: opensearch::build_http_client(),
-            favicon: default_favicon(),
             ui_html: Arc::new("<!DOCTYPE html><html><body>UI</body></html>".to_string()),
         };
         (state, server, dir)
@@ -2493,58 +2444,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn favicon_endpoint_serves_default_and_override() {
-        let (state_default, _dir1) = test_state(false).await;
-        let app_default = build_router(state_default);
-        let default_resp = app_default
-            .oneshot(
-                Request::builder()
-                    .uri("/favicon.ico")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(default_resp.status(), StatusCode::OK);
-        assert_security_headers(default_resp.headers());
-        assert_eq!(
-            default_resp
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok()),
-            Some("image/x-icon")
-        );
-        let default_body = default_resp.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(default_body.as_ref(), DEFAULT_FAVICON_BYTES);
+    async fn favicon_endpoints_serve_embedded_ico_and_png_without_auth() {
+        let (single_state, _dir1) = test_state(false).await;
+        let (oidc_state, _server, _dir2) = oidc_test_state().await;
 
-        let (mut state_override, _dir2) = test_state(false).await;
-        let payload = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-        state_override.favicon = FaviconData {
-            bytes: Bytes::from(payload.clone()),
-            content_type: favicon_content_type(Path::new("icon.png")),
-        };
-        let app_override = build_router(state_override);
+        for app in [build_router(single_state), build_router(oidc_state)] {
+            let ico_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/favicon.ico")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ico_resp.status(), StatusCode::OK);
+            assert_security_headers(ico_resp.headers());
+            assert_eq!(
+                ico_resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("image/x-icon")
+            );
+            let ico_body = ico_resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(ico_body.as_ref(), DEFAULT_FAVICON_ICO_BYTES);
 
-        let override_resp = app_override
-            .oneshot(
-                Request::builder()
-                    .uri("/favicon.ico")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(override_resp.status(), StatusCode::OK);
-        assert_security_headers(override_resp.headers());
-        assert_eq!(
-            override_resp
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok()),
-            Some("image/png")
-        );
-        let override_body = override_resp.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(override_body.as_ref(), payload.as_slice());
+            let png_resp = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/favicon.png")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(png_resp.status(), StatusCode::OK);
+            assert_security_headers(png_resp.headers());
+            assert_eq!(
+                png_resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("image/png")
+            );
+            let png_body = png_resp.into_body().collect().await.unwrap().to_bytes();
+            assert!(png_body.starts_with(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+            assert_eq!(png_body.as_ref(), DEFAULT_FAVICON_PNG_BYTES);
+        }
     }
 
     #[tokio::test]
