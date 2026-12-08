@@ -46,7 +46,6 @@ A lightweight, self-hosted "go links" HTTP redirect service written in Rust with
 | `GOLINKS_PUBLIC_URL` | *(inferred from reverse-proxy / `Host` headers)* | Optional public origin URL (e.g., `https://go.example.com`) embedded in the OpenSearch description XML (`/?action=opensearch`). |
 | `GOLINKS_SECURE_COOKIE` | `true` | Adds the `Secure` attribute to cookies. Set to `false` for local `http://localhost` testing. |
 | `GOLINKS_UI_FILE` | `public/index.html` or `frontend/dist/index.html` | Optional explicit path to the built single-file UI `index.html`. |
-| `FAVICON_FILE` | *(bundled magnifier `.ico`)* | Optional path to override the built-in `/favicon.ico` (`.ico`, `.png`, `.svg`, `.jpg`, `.webp`, `.gif`). |
 
 ## OIDC & Authentik Setup
 

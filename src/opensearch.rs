@@ -79,13 +79,8 @@ fn xml_escape(input: &str) -> String {
 /// Renders the OpenSearch description XML document for the resolved origin.
 /// When `access_secret` is `Some(secret)` (non-empty), appends `&amp;s=<secret>` to the
 /// suggestions URL template so cookie-less clients (e.g., Firefox) can identify the user.
-pub fn render_opensearch_xml(
-    origin: &str,
-    favicon_content_type: &str,
-    access_secret: Option<&str>,
-) -> String {
+pub fn render_opensearch_xml(origin: &str, access_secret: Option<&str>) -> String {
     let escaped_origin = xml_escape(origin.trim_end_matches('/'));
-    let escaped_mime = xml_escape(favicon_content_type);
     let secret_suffix = match access_secret.map(str::trim).filter(|s| !s.is_empty()) {
         Some(secret) => format!("&amp;s={}", xml_escape(secret)),
         None => String::new(),
@@ -96,7 +91,7 @@ pub fn render_opensearch_xml(
   <ShortName>Golinks</ShortName>
   <Description>Search your go-links</Description>
   <InputEncoding>UTF-8</InputEncoding>
-  <Image width="16" height="16" type="{escaped_mime}">{escaped_origin}/favicon.ico</Image>
+  <Image width="64" height="64" type="image/png">{escaped_origin}/favicon.png</Image>
   <Url type="text/html" method="get" template="{escaped_origin}/?action=search&amp;q={{searchTerms}}"/>
   <Url type="application/x-suggestions+json" method="get" template="{escaped_origin}/?action=opensearchSuggest&amp;q={{searchTerms}}{secret_suffix}"/>
 </OpenSearchDescription>
@@ -240,7 +235,7 @@ mod tests {
 
     #[test]
     fn render_opensearch_xml_includes_urls_and_escapes_special_chars() {
-        let xml = render_opensearch_xml("https://go.example.com", "image/x-icon", None);
+        let xml = render_opensearch_xml("https://go.example.com", None);
         assert!(xml.contains("<ShortName>Golinks</ShortName>"));
         assert!(xml.contains(
             "template=\"https://go.example.com/?action=search&amp;q={searchTerms}\""
@@ -250,21 +245,17 @@ mod tests {
         ));
         assert!(!xml.contains("&amp;s="));
         assert!(xml.contains(
-            "<Image width=\"16\" height=\"16\" type=\"image/x-icon\">https://go.example.com/favicon.ico</Image>"
+            "<Image width=\"64\" height=\"64\" type=\"image/png\">https://go.example.com/favicon.png</Image>"
         ));
 
-        let xml_with_secret = render_opensearch_xml(
-            "https://go.example.com",
-            "image/x-icon",
-            Some("deadbeef1234"),
-        );
+        let xml_with_secret =
+            render_opensearch_xml("https://go.example.com", Some("deadbeef1234"));
         assert!(xml_with_secret.contains(
             "template=\"https://go.example.com/?action=opensearchSuggest&amp;q={searchTerms}&amp;s=deadbeef1234\""
         ));
 
-        let escaped = render_opensearch_xml("https://go.example.com", "a&b\"<c>", Some("a&b"));
-        assert!(escaped.contains("type=\"a&amp;b&quot;&lt;c&gt;\""));
-        assert!(escaped.contains("&amp;s=a&amp;b\""));
+        let escaped = render_opensearch_xml("https://go.example.com", Some("a&b\"<c>"));
+        assert!(escaped.contains("&amp;s=a&amp;b&quot;&lt;c&gt;\""));
     }
 
     #[test]

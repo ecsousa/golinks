@@ -12,6 +12,15 @@ function opensearchLinkPlugin() {
           {
             tag: 'link',
             attrs: {
+              rel: 'icon',
+              type: 'image/png',
+              href: '/favicon.png',
+            },
+            injectTo: 'head',
+          },
+          {
+            tag: 'link',
+            attrs: {
               rel: 'search',
               type: 'application/opensearchdescription+xml',
               title: 'Golinks',

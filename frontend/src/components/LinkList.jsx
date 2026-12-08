@@ -1,10 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { INITIAL_FILTER_STATE, hasMixedTagging } from '../filterState.js';
-
-function encodeLinkPath(key) {
-  return key.split('/').map(encodeURIComponent).join('/');
-}
+import { buildOpenSearchUrl } from '../openUrl.js';
 
 export default function LinkList({
   links,
@@ -72,10 +69,7 @@ export default function LinkList({
   function handlePromptSubmit(e) {
     e.preventDefault();
     if (!promptLink) return;
-    const base = `/${encodeLinkPath(promptLink.key)}`;
-    const url = paramValue
-      ? `${base}%20${encodeURIComponent(paramValue)}`
-      : base;
+    const url = buildOpenSearchUrl(promptLink.key, paramValue);
     window.open(url, '_blank', 'noopener,noreferrer');
     setPromptLink(null);
   }
@@ -218,11 +212,11 @@ export default function LinkList({
                 </div>
                 <a
                   className="link-open"
-                  href={`/${encodeLinkPath(key)}`}
+                  href={buildOpenSearchUrl(key)}
                   target="_blank"
                   rel="noopener noreferrer"
                   onClick={(e) => handleOpenClick(e, key, target)}
-                  title={`Open /${key}`}
+                  title={`Open ${key}`}
                 >
                   Open ↗
                 </a>
