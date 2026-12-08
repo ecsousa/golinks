@@ -19,7 +19,7 @@ Instructions and conventions for AI agents working in this repository.
 - `src/db/migrations.rs` — Embedded schema bootstrap and incremental migration runner (`schema_migration` tracking, PostgreSQL advisory lock `pg_advisory_lock`).
 - `src/auth.rs` — `HMAC-SHA256` secret derivation (`derive_auth_token`), random user secret generation (`generate_random_user_secret`), HS256 JWT signing/parsing/verification, constant-time comparison (`subtle::ConstantTimeEq`), cookie extraction, and `Set-Cookie` builder.
 - `src/oidc.rs` — Generic OIDC client (`OidcService`) with cached discovery/JWKS (24h TTL + retry on verification failure), PKCE + nonce validation, stateless HMAC-signed `golinks_oidc_state` cookie, username claim extraction (ID token + `userinfo` fallback), and `sanitize_next_path`.
-- `assets/favicon.ico` & `assets/favicon.png` — Bundled magnifier icons (`.ico` and 64×64 `.png`) embedded into the binary via `include_bytes!`.
+- `assets/favicon.ico` & `assets/favicon.png` — Bundled magnifier icons (`.ico` and 512×512 `.png`) embedded into the binary via `include_bytes!`.
 - `frontend/` — React 18 + `react-router-dom` (`HashRouter`) + Vite + `vite-plugin-singlefile` app that builds to a single self-contained `frontend/dist/index.html`.
 - `Dockerfile` — Multi-stage build (`node:24-slim` → `rust:1-trixie` → `debian:trixie-slim`) copying `build.rs`, `db/`, and `frontend/dist/index.html` to `/app/public/index.html`, defaulting to `GOLINKS_DB_ENGINE=sqlite` and `GOLINKS_DB_PATH=/data/golinks.db`.
 - `Dockerfile.release` — Multi-arch release image packaging prebuilt `bin/golinks-${TARGETARCH}` + `public/`, defaulting to `GOLINKS_DB_ENGINE=sqlite` and `GOLINKS_DB_PATH=/data/golinks.db`.
@@ -41,7 +41,7 @@ Do **not** break these invariants without explicit user approval:
    - Single-user mode (`GOLINKS_OIDC_ENABLED=false`, default) stores `HMAC-SHA256(key, "golinks-session-v1")` (`auth::derive_auth_token`) in `users.user_secret`—never the raw `GOLINKS_USER_SECRET_KEY`.
    - OIDC mode (`GOLINKS_OIDC_ENABLED=true`) ignores `GOLINKS_USERNAME` and `GOLINKS_USER_SECRET_KEY`, redirects unauthenticated `/` and `/<keyword>` requests directly to the OIDC provider using a stateless HMAC-signed `golinks_oidc_state` cookie, and auto-provisions users via `Database::get_or_create_user` with a random 64-char hex `user_secret` (preserving existing non-empty secrets and rotating empty secrets).
    - Always use constant-time comparison (`auth::constant_time_eq` / `verify_jwt_signature`, rejecting empty secrets) for derived secrets, JWT signatures, and OIDC state verification.
-   - Keep `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, and `X-Content-Type-Options: nosniff` on **every** response.
+   - Keep `Referrer-Policy: no-referrer` and `X-Content-Type-Options: nosniff` on **every** response, and `Cache-Control: no-store` on every response except the public embedded `/favicon.ico` and `/favicon.png` routes (which return `Cache-Control: public, max-age=86400`).
    - Sanitize `next` redirect targets (must start with `/`, not `//`, no `\`, `\r`, `\n`).
 3. **Database & Migrations:**
    - When `GOLINKS_OIDC_ENABLED=false`, `GOLINKS_USER_SECRET_KEY` is required (non-empty) and `GOLINKS_USERNAME` defaults to `golinks` (max 255 chars); startup syncs the active user via `Database::sync_user` and stores `AuthMode::SingleUser { active_user_id }` in `AppState`.
