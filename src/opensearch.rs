@@ -97,23 +97,28 @@ pub fn render_opensearch_xml(
   <Description>Search your go-links</Description>
   <InputEncoding>UTF-8</InputEncoding>
   <Image width="16" height="16" type="{escaped_mime}">{escaped_origin}/favicon.ico</Image>
-  <Url type="text/html" method="get" template="{escaped_origin}/{{searchTerms}}"/>
+  <Url type="text/html" method="get" template="{escaped_origin}/?action=search&amp;q={{searchTerms}}"/>
   <Url type="application/x-suggestions+json" method="get" template="{escaped_origin}/?action=opensearchSuggest&amp;q={{searchTerms}}{secret_suffix}"/>
 </OpenSearchDescription>
 "#
     )
 }
 
-/// Rewrites the OpenSearch discovery `<link>` href in the served HTML to include `&amp;s=<secret>`.
-pub fn inject_opensearch_access_secret(html: &str, access_secret: &str) -> String {
-    let trimmed = access_secret.trim();
-    if trimmed.is_empty() {
-        return html.to_string();
-    }
-    let escaped = xml_escape(trimmed);
+/// Rewrites the OpenSearch discovery `<link>` href in the served HTML to use the full public
+/// origin (`{origin}/?action=opensearch`), optionally appending `&amp;s=<secret>` when authenticated.
+pub fn inject_opensearch_discovery_url(
+    html: &str,
+    origin: &str,
+    access_secret: Option<&str>,
+) -> String {
+    let escaped_origin = xml_escape(origin.trim_end_matches('/'));
+    let secret_suffix = match access_secret.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(secret) => format!("&amp;s={}", xml_escape(secret)),
+        None => String::new(),
+    };
     html.replace(
         "href=\"/?action=opensearch\"",
-        &format!("href=\"/?action=opensearch&amp;s={escaped}\""),
+        &format!("href=\"{escaped_origin}/?action=opensearch{secret_suffix}\""),
     )
 }
 
@@ -237,7 +242,9 @@ mod tests {
     fn render_opensearch_xml_includes_urls_and_escapes_special_chars() {
         let xml = render_opensearch_xml("https://go.example.com", "image/x-icon", None);
         assert!(xml.contains("<ShortName>Golinks</ShortName>"));
-        assert!(xml.contains("template=\"https://go.example.com/{searchTerms}\""));
+        assert!(xml.contains(
+            "template=\"https://go.example.com/?action=search&amp;q={searchTerms}\""
+        ));
         assert!(xml.contains(
             "template=\"https://go.example.com/?action=opensearchSuggest&amp;q={searchTerms}\""
         ));
@@ -261,11 +268,19 @@ mod tests {
     }
 
     #[test]
-    fn inject_opensearch_access_secret_rewrites_discovery_link_href() {
+    fn inject_opensearch_discovery_url_rewrites_with_full_origin_and_optional_secret() {
         let html = r#"<html><head><link rel="search" type="application/opensearchdescription+xml" title="Golinks" href="/?action=opensearch"></head><body></body></html>"#;
-        let injected = inject_opensearch_access_secret(html, "abc123def456");
-        assert!(injected.contains(r#"href="/?action=opensearch&amp;s=abc123def456""#));
-        assert!(!injected.contains(r#"href="/?action=opensearch""#));
+
+        let unauthed = inject_opensearch_discovery_url(html, "https://go.example.com/", None);
+        assert!(unauthed.contains(r#"href="https://go.example.com/?action=opensearch""#));
+        assert!(!unauthed.contains("&amp;s="));
+
+        let authed =
+            inject_opensearch_discovery_url(html, "https://go.example.com/", Some("abc123def456"));
+        assert!(authed.contains(
+            r#"href="https://go.example.com/?action=opensearch&amp;s=abc123def456""#
+        ));
+        assert!(!authed.contains(r#"href="/?action=opensearch""#));
     }
 
     #[test]

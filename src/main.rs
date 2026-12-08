@@ -321,14 +321,44 @@ async fn authenticate_access_secret(state: &AppState, raw_secret: &str) -> Optio
     Some(user)
 }
 
-async fn render_authenticated_ui_html(state: &AppState, user_id: i32) -> String {
-    match state.db.ensure_user_access_secret(user_id).await {
-        Ok(secret) => opensearch::inject_opensearch_access_secret(&state.ui_html, &secret),
-        Err(err) => {
-            eprintln!("Database error ensuring user access_secret: {err}");
-            state.ui_html.as_str().to_string()
-        }
+async fn render_ui_html(
+    state: &AppState,
+    headers: &HeaderMap,
+    user_id: Option<i32>,
+) -> String {
+    let origin = opensearch::resolve_public_origin(
+        state.public_url.as_deref(),
+        headers,
+        state.secure_cookie,
+    );
+    let access_secret = match user_id {
+        Some(uid) => match state.db.ensure_user_access_secret(uid).await {
+            Ok(secret) => Some(secret),
+            Err(err) => {
+                eprintln!("Database error ensuring user access_secret: {err}");
+                None
+            }
+        },
+        None => None,
+    };
+    opensearch::inject_opensearch_discovery_url(&state.ui_html, &origin, access_secret.as_deref())
+}
+
+async fn redirect_unauthenticated(state: &AppState, uri: &Uri) -> Response {
+    let next = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+    if let AuthMode::Oidc(oidc) = &state.auth_mode {
+        let sanitized = sanitize_next_path(Some(next));
+        return redirect_to_oidc_login(state, oidc, &sanitized).await;
     }
+    let encoded_next: String = form_urlencoded::byte_serialize(next.as_bytes()).collect();
+    (
+        StatusCode::FOUND,
+        [(header::LOCATION, format!("/?next={encoded_next}"))],
+    )
+        .into_response()
 }
 
 async fn redirect_to_oidc_login(
@@ -529,6 +559,7 @@ fn normalize_and_validate_tags(raw_tags: &[String]) -> Result<Vec<String>, &'sta
 async fn handle_root_get(
     State(state): State<AppState>,
     headers: HeaderMap,
+    uri: Uri,
     Query(query): Query<RootQuery>,
 ) -> Response {
     match query.action.as_deref() {
@@ -539,7 +570,7 @@ async fn handle_root_get(
                 }
                 match authenticate_session(&state, &headers).await {
                     Ok(Some((user, refreshed_cookie))) => {
-                        let html = render_authenticated_ui_html(&state, user.user_id).await;
+                        let html = render_ui_html(&state, &headers, Some(user.user_id)).await;
                         let resp = (StatusCode::OK, Html(html)).into_response();
                         with_set_cookie(resp, refreshed_cookie)
                     }
@@ -552,13 +583,53 @@ async fn handle_root_get(
             } else {
                 match authenticate_session(&state, &headers).await {
                     Ok(Some((user, refreshed_cookie))) => {
-                        let html = render_authenticated_ui_html(&state, user.user_id).await;
+                        let html = render_ui_html(&state, &headers, Some(user.user_id)).await;
                         let resp = (StatusCode::OK, Html(html)).into_response();
                         with_set_cookie(resp, refreshed_cookie)
                     }
-                    _ => (StatusCode::OK, Html(state.ui_html.as_str().to_string())).into_response(),
+                    _ => {
+                        let html = render_ui_html(&state, &headers, None).await;
+                        (StatusCode::OK, Html(html)).into_response()
+                    }
                 }
             }
+        }
+        Some("search") => {
+            let (user, refreshed_cookie) = match authenticate_session(&state, &headers).await {
+                Ok(Some(auth_res)) => auth_res,
+                Ok(None) => return redirect_unauthenticated(&state, &uri).await,
+                Err(resp) => return resp,
+            };
+
+            let raw_q = query.q.as_deref().unwrap_or("");
+            if raw_q.trim().is_empty() {
+                let resp =
+                    (StatusCode::FOUND, [(header::LOCATION, "/".to_string())]).into_response();
+                return with_set_cookie(resp, refreshed_cookie);
+            }
+
+            let full_path = uri
+                .path_and_query()
+                .map(|pq| pq.as_str())
+                .unwrap_or_else(|| uri.path());
+            let trimmed_start = raw_q.trim_start();
+            let (link_key, decoded_rest) = match trimmed_start.find(' ') {
+                Some(idx) => (&trimmed_start[..idx], &trimmed_start[idx + 1..]),
+                None => (trimmed_start, ""),
+            };
+            let rest_for_cookie = utf8_percent_encode(decoded_rest, NON_ALPHANUMERIC).to_string();
+
+            resolve_and_redirect(
+                &state,
+                &user,
+                refreshed_cookie,
+                full_path,
+                trimmed_start,
+                link_key,
+                decoded_rest,
+                &rest_for_cookie,
+            )
+            .await
         }
         Some("getLinks") => {
             let (user, refreshed_cookie) = match authenticate_session(&state, &headers).await {
@@ -949,22 +1020,7 @@ async fn handle_redirect(
 ) -> Response {
     let (user, refreshed_cookie) = match authenticate_session(&state, &headers).await {
         Ok(Some(auth_res)) => auth_res,
-        Ok(None) => {
-            let next = uri
-                .path_and_query()
-                .map(|pq| pq.as_str())
-                .unwrap_or("/");
-            if let AuthMode::Oidc(oidc) = &state.auth_mode {
-                let sanitized = sanitize_next_path(Some(next));
-                return redirect_to_oidc_login(&state, oidc, &sanitized).await;
-            }
-            let encoded_next: String = form_urlencoded::byte_serialize(next.as_bytes()).collect();
-            return (
-                StatusCode::FOUND,
-                [(header::LOCATION, format!("/?next={encoded_next}"))],
-            )
-                .into_response();
-        }
+        Ok(None) => return redirect_unauthenticated(&state, &uri).await,
         Err(resp) => return resp,
     };
 
@@ -980,12 +1036,38 @@ async fn handle_redirect(
 
     let (link_key_raw, rest_raw) = split_link_and_rest(trimmed);
     let link_key = percent_decode_str(link_key_raw).decode_utf8_lossy();
+    let decoded_rest = percent_decode_str(rest_raw).decode_utf8_lossy();
+    let raw_input = match uri.query() {
+        Some(q) => format!("{trimmed}?{q}"),
+        None => trimmed.to_string(),
+    };
+    let decoded_full_input = percent_decode_str(&raw_input).decode_utf8_lossy();
 
-    let template = match state
-        .db
-        .get_link_target(user.user_id, link_key.as_ref())
-        .await
-    {
+    resolve_and_redirect(
+        &state,
+        &user,
+        refreshed_cookie,
+        full_path,
+        decoded_full_input.as_ref(),
+        link_key.as_ref(),
+        decoded_rest.as_ref(),
+        rest_raw,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_and_redirect(
+    state: &AppState,
+    user: &User,
+    refreshed_cookie: HeaderValue,
+    full_path: &str,
+    decoded_full_input: &str,
+    link_key: &str,
+    decoded_rest: &str,
+    rest_raw_for_cookie: &str,
+) -> Response {
+    let template = match state.db.get_link_target(user.user_id, link_key).await {
         Ok(Some(t)) => t,
         Ok(None) => {
             let fallback_url = match state.db.get_user_config(user.user_id).await {
@@ -997,13 +1079,13 @@ async fn handle_redirect(
             };
             if let Some(fallback_template) = fallback_url {
                 let target =
-                    build_fallback_redirect_target(&fallback_template, trimmed, uri.query());
+                    build_fallback_redirect_target(&fallback_template, decoded_full_input);
                 if state.verbose {
                     eprintln!(
                         "{}",
                         format_verbose_redirect_log(
                             full_path,
-                            link_key.as_ref(),
+                            link_key,
                             None,
                             RedirectKind::Fallback,
                             &target,
@@ -1014,14 +1096,14 @@ async fn handle_redirect(
                 return with_set_cookie(resp, refreshed_cookie);
             }
 
-            let encoded_key = utf8_percent_encode(link_key.as_ref(), NON_ALPHANUMERIC).to_string();
+            let encoded_key = utf8_percent_encode(link_key, NON_ALPHANUMERIC).to_string();
             let edit_location = format!("/#/edit/{encoded_key}");
             if state.verbose {
                 eprintln!(
                     "{}",
                     format_verbose_redirect_log(
                         full_path,
-                        link_key.as_ref(),
+                        link_key,
                         None,
                         RedirectKind::EditFallbackEmpty,
                         &edit_location,
@@ -1030,7 +1112,7 @@ async fn handle_redirect(
             }
             let resp = (StatusCode::FOUND, [(header::LOCATION, edit_location)]).into_response();
             let pending_cookie =
-                build_pending_query_cookie(link_key.as_ref(), rest_raw, state.secure_cookie);
+                build_pending_query_cookie(link_key, rest_raw_for_cookie, state.secure_cookie);
             let resp = with_set_cookie(resp, refreshed_cookie);
             return with_set_cookie(resp, pending_cookie);
         }
@@ -1041,7 +1123,6 @@ async fn handle_redirect(
     };
 
     let (target, redirect_kind) = if !template.contains("%s") {
-        let decoded_rest = percent_decode_str(rest_raw).decode_utf8_lossy();
         if !decoded_rest.trim().is_empty() {
             let fallback_url = match state.db.get_user_config(user.user_id).await {
                 Ok(cfg) => cfg.fallback_search_url,
@@ -1052,7 +1133,7 @@ async fn handle_redirect(
             };
             if let Some(fallback_template) = fallback_url {
                 (
-                    build_fallback_redirect_target(&fallback_template, trimmed, uri.query()),
+                    build_fallback_redirect_target(&fallback_template, decoded_full_input),
                     RedirectKind::Fallback,
                 )
             } else {
@@ -1061,10 +1142,9 @@ async fn handle_redirect(
         } else {
             (template.clone(), RedirectKind::Golinks)
         }
-    } else if rest_raw.is_empty() {
+    } else if decoded_rest.is_empty() {
         (template.replace("%s", ""), RedirectKind::Golinks)
     } else {
-        let decoded_rest = percent_decode_str(rest_raw).decode_utf8_lossy();
         let encoded_rest: String =
             form_urlencoded::byte_serialize(decoded_rest.as_bytes()).collect();
         (template.replace("%s", &encoded_rest), RedirectKind::Golinks)
@@ -1075,7 +1155,7 @@ async fn handle_redirect(
             "{}",
             format_verbose_redirect_log(
                 full_path,
-                link_key.as_ref(),
+                link_key,
                 Some(&template),
                 redirect_kind,
                 &target,
@@ -1087,16 +1167,7 @@ async fn handle_redirect(
     with_set_cookie(resp, refreshed_cookie)
 }
 
-fn build_fallback_redirect_target(
-    fallback_template: &str,
-    trimmed: &str,
-    query: Option<&str>,
-) -> String {
-    let raw_input = match query {
-        Some(q) => format!("{trimmed}?{q}"),
-        None => trimmed.to_string(),
-    };
-    let decoded_input = percent_decode_str(&raw_input).decode_utf8_lossy();
+fn build_fallback_redirect_target(fallback_template: &str, decoded_input: &str) -> String {
     let encoded_input: String =
         form_urlencoded::byte_serialize(decoded_input.as_bytes()).collect();
     fallback_template.replace("%s", &encoded_input)
@@ -3434,7 +3505,9 @@ mod tests {
             Some("application/opensearchdescription+xml; charset=utf-8")
         );
         let xml = body_text(resp).await;
-        assert!(xml.contains("template=\"https://go.example.com/{searchTerms}\""));
+        assert!(xml.contains(
+            "template=\"https://go.example.com/?action=search&amp;q={searchTerms}\""
+        ));
         assert!(xml.contains(
             "template=\"https://go.example.com/?action=opensearchSuggest&amp;q={searchTerms}\""
         ));
@@ -3454,7 +3527,9 @@ mod tests {
             .unwrap();
         assert_eq!(resp2.status(), StatusCode::OK);
         let xml2 = body_text(resp2).await;
-        assert!(xml2.contains("template=\"https://override.example.com/{searchTerms}\""));
+        assert!(xml2.contains(
+            "template=\"https://override.example.com/?action=search&amp;q={searchTerms}\""
+        ));
     }
 
     #[tokio::test]
@@ -3838,18 +3913,25 @@ mod tests {
         );
         let app = build_router(state.clone());
 
-        // Unauthenticated GET / must NOT leak access_secret.
+        // Unauthenticated GET / uses full origin and must NOT leak access_secret.
         let unauth = app
             .clone()
-            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header("x-forwarded-proto", "https")
+                    .header("x-forwarded-host", "go.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::OK);
         let unauth_html = body_text(unauth).await;
-        assert!(unauth_html.contains(r#"href="/?action=opensearch""#));
+        assert!(unauth_html.contains(r#"href="https://go.example.com/?action=opensearch""#));
         assert!(!unauth_html.contains("&amp;s="));
 
-        // Authenticated GET / generates and injects access_secret consistently across reloads.
+        // Authenticated GET / generates and injects full-origin URL + access_secret consistently.
         let cookie = make_jwt_cookie("golinks", "someSuperSecretValue");
         let authed1 = app
             .clone()
@@ -3857,6 +3939,8 @@ mod tests {
                 Request::builder()
                     .uri("/")
                     .header(header::COOKIE, &cookie)
+                    .header("x-forwarded-proto", "https")
+                    .header("x-forwarded-host", "go.example.com")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -3871,13 +3955,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(secret.len(), 64);
-        assert!(html1.contains(&format!(r#"href="/?action=opensearch&amp;s={secret}""#)));
+        assert!(html1.contains(&format!(
+            r#"href="https://go.example.com/?action=opensearch&amp;s={secret}""#
+        )));
 
         let authed2 = app
             .oneshot(
                 Request::builder()
                     .uri("/")
                     .header(header::COOKIE, &cookie)
+                    .header("x-forwarded-proto", "https")
+                    .header("x-forwarded-host", "go.example.com")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -3885,7 +3973,9 @@ mod tests {
             .unwrap();
         assert_eq!(authed2.status(), StatusCode::OK);
         let html2 = body_text(authed2).await;
-        assert!(html2.contains(&format!(r#"href="/?action=opensearch&amp;s={secret}""#)));
+        assert!(html2.contains(&format!(
+            r#"href="https://go.example.com/?action=opensearch&amp;s={secret}""#
+        )));
     }
 
     #[tokio::test]
@@ -4116,5 +4206,248 @@ mod tests {
         let bob_json: serde_json::Value =
             serde_json::from_str(&body_text(bob_resp).await).unwrap();
         assert_eq!(bob_json, json!(["al", ["almanac"]]));
+    }
+
+    #[tokio::test]
+    async fn action_search_handles_auth_links_params_special_chars_fallback_and_edit() {
+        let (state, _dir) = test_state(false).await;
+        let app = build_router(state);
+        let cookie = make_jwt_cookie("golinks", "someSuperSecretValue");
+
+        // Unauthenticated single-user redirects to /?next=... preserving full search query.
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=search&q=docs")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::FOUND);
+        assert_eq!(
+            unauth
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/?next=%2F%3Faction%3Dsearch%26q%3Ddocs")
+        );
+
+        // Unauthenticated OIDC redirects directly to OIDC provider.
+        let (oidc_state, _server, _oidc_dir) = oidc_test_state().await;
+        let oidc_app = build_router(oidc_state);
+        let oidc_unauth = oidc_app
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=search&q=docs")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(oidc_unauth.status(), StatusCode::FOUND);
+        assert!(
+            oidc_unauth
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .contains("/authorize?")
+        );
+
+        // Empty/whitespace q redirects to / with refreshed cookie.
+        let empty = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=search&q=%20%20")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty.status(), StatusCode::FOUND);
+        assert_eq!(
+            empty
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/")
+        );
+        assert!(empty.headers().get(header::SET_COOKIE).is_some());
+
+        // Static link match
+        let static_hit = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=search&q=docs")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(static_hit.status(), StatusCode::FOUND);
+        assert_eq!(
+            static_hit
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://docs.example.com")
+        );
+
+        // Parameterized link with &, ?, =, and literal % (no double-decoding!)
+        let param_hit = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=search&q=google+rust+%26+axum%3Fv%3D1%25")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(param_hit.status(), StatusCode::FOUND);
+        assert_eq!(
+            param_hit
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://www.google.com/search?q=rust+%26+axum%3Fv%3D1%25")
+        );
+
+        // Static link + extra params WITHOUT fallback -> redirects to static link.
+        let static_no_fb = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=search&q=docs+how+to")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(static_no_fb.status(), StatusCode::FOUND);
+        assert_eq!(
+            static_no_fb
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://docs.example.com")
+        );
+
+        // Miss with params WITHOUT fallback -> /#/edit/unknown + pending query cookie.
+        let miss_edit = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=search&q=unknown+arg+two")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(miss_edit.status(), StatusCode::FOUND);
+        assert_eq!(
+            miss_edit
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/#/edit/unknown")
+        );
+        assert!(
+            miss_edit
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .any(|c| c.starts_with("golinks_pending_query="))
+        );
+
+        // Configure fallbackSearchUrl
+        let save_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/?action=saveConfig")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"fallbackSearchUrl":"https://search.example.com/?q=%s"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_resp.status(), StatusCode::OK);
+
+        // Static link + extra params WITH fallback -> redirects to fallback with full query.
+        let static_with_fb = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=search&q=docs+how+to")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(static_with_fb.status(), StatusCode::FOUND);
+        assert_eq!(
+            static_with_fb
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://search.example.com/?q=docs+how+to")
+        );
+
+        // Static link + trailing space only WITH fallback -> still redirects to static link.
+        let static_trailing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=search&q=docs+")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(static_trailing.status(), StatusCode::FOUND);
+        assert_eq!(
+            static_trailing
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://docs.example.com")
+        );
+
+        // Miss WITH fallback -> redirects to fallback with full query.
+        let miss_fb = app
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=search&q=unknown+arg")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(miss_fb.status(), StatusCode::FOUND);
+        assert_eq!(
+            miss_fb
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://search.example.com/?q=unknown+arg")
+        );
     }
 }
