@@ -24,7 +24,7 @@ function opensearchLinkPlugin() {
               rel: 'search',
               type: 'application/opensearchdescription+xml',
               title: 'Golinks',
-              href: '/?action=opensearch',
+              href: '/o',
             },
             injectTo: 'head',
           },
@@ -39,15 +39,12 @@ export default defineConfig({
   server: {
     port: 3000,
     proxy: {
-      '/': {
-        target: 'http://localhost:8080',
-        changeOrigin: true,
-        bypass(req) {
-          if (!req.url || !req.url.includes('action=')) {
-            return req.url;
-          }
-        },
-      },
+      '/a': { target: 'http://localhost:8080', changeOrigin: true },
+      '/g': { target: 'http://localhost:8080', changeOrigin: true },
+      '/o': { target: 'http://localhost:8080', changeOrigin: true },
+      '/s': { target: 'http://localhost:8080', changeOrigin: true },
+      '/favicon.ico': { target: 'http://localhost:8080', changeOrigin: true },
+      '/favicon.png': { target: 'http://localhost:8080', changeOrigin: true },
     },
   },
   build: {
