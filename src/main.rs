@@ -2173,7 +2173,7 @@ mod tests {
                 .starts_with(&format!("{}/authorize", server.issuer_url))
         );
 
-        // GET /?action=getLinks returns 401 with oidcEnabled: true
+        // GET /a/getLinks returns 401 with oidcEnabled: true
         let api_resp = app
             .clone()
             .oneshot(
@@ -2189,7 +2189,7 @@ mod tests {
             serde_json::from_str(&body_text(api_resp).await).unwrap();
         assert_eq!(api_body["oidcEnabled"], true);
 
-        // POST /?action=login is disabled (403)
+        // POST /a/login is disabled (403)
         let login_resp = app
             .oneshot(
                 Request::builder()
