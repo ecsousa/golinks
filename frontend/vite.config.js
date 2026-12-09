@@ -39,10 +39,10 @@ export default defineConfig({
   server: {
     port: 3000,
     proxy: {
-      '/a': { target: 'http://localhost:8080', changeOrigin: true },
-      '/g': { target: 'http://localhost:8080', changeOrigin: true },
-      '/o': { target: 'http://localhost:8080', changeOrigin: true },
-      '/s': { target: 'http://localhost:8080', changeOrigin: true },
+      '^/a(?:/|\\?|$)': { target: 'http://localhost:8080', changeOrigin: true },
+      '^/g(?:/|\\?|$)': { target: 'http://localhost:8080', changeOrigin: true },
+      '^/o(?:/|\\?|$)': { target: 'http://localhost:8080', changeOrigin: true },
+      '^/s(?:/|\\?|$)': { target: 'http://localhost:8080', changeOrigin: true },
       '/favicon.ico': { target: 'http://localhost:8080', changeOrigin: true },
       '/favicon.png': { target: 'http://localhost:8080', changeOrigin: true },
     },
