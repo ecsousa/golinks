@@ -173,7 +173,9 @@ async fn add_security_headers(request: Request<axum::body::Body>, next: Next) ->
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers
+        .entry(header::CACHE_CONTROL)
+        .or_insert_with(|| HeaderValue::from_static("no-store"));
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -1181,7 +1183,10 @@ fn split_link_and_rest(trimmed: &str) -> (&str, &str) {
 async fn handle_favicon_ico() -> Response {
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "image/x-icon")],
+        [
+            (header::CONTENT_TYPE, "image/x-icon"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
         Bytes::from_static(DEFAULT_FAVICON_ICO_BYTES),
     )
         .into_response()
@@ -1190,7 +1195,10 @@ async fn handle_favicon_ico() -> Response {
 async fn handle_favicon_png() -> Response {
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "image/png")],
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
         Bytes::from_static(DEFAULT_FAVICON_PNG_BYTES),
     )
         .into_response()
@@ -2460,7 +2468,27 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(ico_resp.status(), StatusCode::OK);
-            assert_security_headers(ico_resp.headers());
+            assert_eq!(
+                ico_resp
+                    .headers()
+                    .get(header::REFERRER_POLICY)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-referrer")
+            );
+            assert_eq!(
+                ico_resp
+                    .headers()
+                    .get(header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff")
+            );
+            assert_eq!(
+                ico_resp
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("public, max-age=86400")
+            );
             assert_eq!(
                 ico_resp
                     .headers()
@@ -2481,7 +2509,27 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(png_resp.status(), StatusCode::OK);
-            assert_security_headers(png_resp.headers());
+            assert_eq!(
+                png_resp
+                    .headers()
+                    .get(header::REFERRER_POLICY)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-referrer")
+            );
+            assert_eq!(
+                png_resp
+                    .headers()
+                    .get(header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff")
+            );
+            assert_eq!(
+                png_resp
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("public, max-age=86400")
+            );
             assert_eq!(
                 png_resp
                     .headers()
@@ -2491,6 +2539,9 @@ mod tests {
             );
             let png_body = png_resp.into_body().collect().await.unwrap().to_bytes();
             assert!(png_body.starts_with(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+            let width = u32::from_be_bytes(png_body[16..20].try_into().unwrap());
+            let height = u32::from_be_bytes(png_body[20..24].try_into().unwrap());
+            assert_eq!((width, height), (512, 512));
             assert_eq!(png_body.as_ref(), DEFAULT_FAVICON_PNG_BYTES);
         }
     }
@@ -3453,6 +3504,11 @@ mod tests {
             Some("application/opensearchdescription+xml; charset=utf-8")
         );
         let xml = body_text(resp).await;
+        assert!(xml.contains(
+            "<Image width=\"512\" height=\"512\" type=\"image/png\">https://go.example.com/favicon.png</Image>"
+        ));
+        assert!(xml.contains("<Query role=\"example\" searchTerms=\"docs\" />"));
+        assert!(!xml.contains("method="));
         assert!(xml.contains(
             "template=\"https://go.example.com/?action=search&amp;q={searchTerms}\""
         ));
