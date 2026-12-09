@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { deleteLink, saveLink, suggestLinks, UnauthorizedError } from '../api.js';
+import { buildOpenSearchUrl } from '../openUrl.js';
 
 const PENDING_QUERY_COOKIE = 'golinks_pending_query';
 
@@ -189,11 +190,8 @@ export default function EditLink({ links, onDataUpdated, onUnauthorized }) {
   }, [routeKeyword, isExisting, fromMiss, onUnauthorized]);
 
   function handleSuggestionClick(suggestedKey) {
-    const encodedKey = encodeURIComponent(suggestedKey);
-    const dest = pendingRestRaw
-      ? `/${encodedKey}%20${pendingRestRaw}`
-      : `/${encodedKey}`;
-    window.location.assign(dest);
+    const paramValue = pendingRestRaw ? safeDecodeQuery(pendingRestRaw) : '';
+    window.location.assign(buildOpenSearchUrl(suggestedKey, paramValue));
   }
 
   function handleTagInputChange(e) {

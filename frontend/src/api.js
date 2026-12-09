@@ -15,7 +15,7 @@ async function parseJsonSafe(resp) {
 }
 
 export async function getLinks() {
-  const resp = await fetch('/?action=getLinks', {
+  const resp = await fetch('/a/getLinks', {
     method: 'GET',
     credentials: 'same-origin',
     headers: { Accept: 'application/json' },
@@ -35,7 +35,7 @@ export async function getLinks() {
 
 export async function suggestLinks(keyword) {
   const resp = await fetch(
-    `/?action=suggestLinks&keyword=${encodeURIComponent(keyword)}`,
+    `/a/suggestLinks?keyword=${encodeURIComponent(keyword)}`,
     {
       method: 'GET',
       credentials: 'same-origin',
@@ -53,7 +53,7 @@ export async function suggestLinks(keyword) {
 }
 
 export async function login(secret) {
-  const resp = await fetch('/?action=login', {
+  const resp = await fetch('/a/login', {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
@@ -67,7 +67,7 @@ export async function login(secret) {
 }
 
 export async function saveLink({ originalKey, key, target, tags = [] }) {
-  const resp = await fetch('/?action=saveLink', {
+  const resp = await fetch('/a/saveLink', {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
@@ -87,7 +87,7 @@ export async function saveLink({ originalKey, key, target, tags = [] }) {
 }
 
 export async function deleteLink(key) {
-  const resp = await fetch('/?action=deleteLink', {
+  const resp = await fetch('/a/deleteLink', {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
@@ -107,7 +107,7 @@ export async function deleteLink(key) {
 }
 
 export async function getConfig() {
-  const resp = await fetch('/?action=getConfig', {
+  const resp = await fetch('/a/getConfig', {
     method: 'GET',
     credentials: 'same-origin',
     headers: { Accept: 'application/json' },
@@ -133,7 +133,7 @@ export async function saveConfig({
   fallbackSearchUrl,
   fallbackSuggestionsUrl = '',
 }) {
-  const resp = await fetch('/?action=saveConfig', {
+  const resp = await fetch('/a/saveConfig', {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },

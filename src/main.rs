@@ -14,10 +14,10 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Json, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -40,7 +40,7 @@ const OPENSEARCH_TOTAL_LIMIT: usize = 10;
 
 const FALLBACK_UI_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
-<head><meta charset="utf-8"><title>Golinks</title><link rel="search" type="application/opensearchdescription+xml" title="Golinks" href="/?action=opensearch"></head>
+<head><meta charset="utf-8"><title>Golinks</title><link rel="search" type="application/opensearchdescription+xml" title="Golinks" href="/o"></head>
 <body><p>Frontend bundle not found. Build <code>frontend/</code> and place <code>index.html</code> in <code>public/</code> or <code>frontend/dist/</code>.</p></body>
 </html>"#;
 
@@ -122,10 +122,6 @@ impl AppState {
 
 #[derive(Deserialize)]
 struct RootQuery {
-    action: Option<String>,
-    keyword: Option<String>,
-    q: Option<String>,
-    s: Option<String>,
     code: Option<String>,
     state: Option<String>,
     error: Option<String>,
@@ -134,8 +130,24 @@ struct RootQuery {
 }
 
 #[derive(Deserialize)]
-struct ActionQuery {
-    action: Option<String>,
+struct SearchQuery {
+    q: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SuggestLinksQuery {
+    keyword: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OpenSearchQuery {
+    s: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OpenSearchSuggestQuery {
+    q: Option<String>,
+    s: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -555,460 +567,44 @@ fn normalize_and_validate_tags(raw_tags: &[String]) -> Result<Vec<String>, &'sta
 async fn handle_root_get(
     State(state): State<AppState>,
     headers: HeaderMap,
-    uri: Uri,
     Query(query): Query<RootQuery>,
 ) -> Response {
-    match query.action.as_deref() {
-        None => {
-            if let AuthMode::Oidc(oidc) = &state.auth_mode {
-                if query.code.is_some() || query.error.is_some() {
-                    return handle_oidc_callback(&state, oidc, &headers, &query).await;
-                }
-                match authenticate_session(&state, &headers).await {
-                    Ok(Some((user, refreshed_cookie))) => {
-                        let html = render_ui_html(&state, &headers, Some(user.user_id)).await;
-                        let resp = (StatusCode::OK, Html(html)).into_response();
-                        with_set_cookie(resp, refreshed_cookie)
-                    }
-                    Ok(None) => {
-                        let next = sanitize_next_path(query.next.as_deref());
-                        redirect_to_oidc_login(&state, oidc, &next).await
-                    }
-                    Err(resp) => resp,
-                }
-            } else {
-                match authenticate_session(&state, &headers).await {
-                    Ok(Some((user, refreshed_cookie))) => {
-                        let html = render_ui_html(&state, &headers, Some(user.user_id)).await;
-                        let resp = (StatusCode::OK, Html(html)).into_response();
-                        with_set_cookie(resp, refreshed_cookie)
-                    }
-                    _ => {
-                        let html = render_ui_html(&state, &headers, None).await;
-                        (StatusCode::OK, Html(html)).into_response()
-                    }
-                }
+    if let AuthMode::Oidc(oidc) = &state.auth_mode {
+        if query.code.is_some() || query.error.is_some() {
+            return handle_oidc_callback(&state, oidc, &headers, &query).await;
+        }
+        match authenticate_session(&state, &headers).await {
+            Ok(Some((user, refreshed_cookie))) => {
+                let html = render_ui_html(&state, &headers, Some(user.user_id)).await;
+                let resp = (StatusCode::OK, Html(html)).into_response();
+                with_set_cookie(resp, refreshed_cookie)
+            }
+            Ok(None) => {
+                let next = sanitize_next_path(query.next.as_deref());
+                redirect_to_oidc_login(&state, oidc, &next).await
+            }
+            Err(resp) => resp,
+        }
+    } else {
+        match authenticate_session(&state, &headers).await {
+            Ok(Some((user, refreshed_cookie))) => {
+                let html = render_ui_html(&state, &headers, Some(user.user_id)).await;
+                let resp = (StatusCode::OK, Html(html)).into_response();
+                with_set_cookie(resp, refreshed_cookie)
+            }
+            _ => {
+                let html = render_ui_html(&state, &headers, None).await;
+                (StatusCode::OK, Html(html)).into_response()
             }
         }
-        Some("search") => {
-            let (user, refreshed_cookie) = match authenticate_session(&state, &headers).await {
-                Ok(Some(auth_res)) => auth_res,
-                Ok(None) => return redirect_unauthenticated(&state, &uri).await,
-                Err(resp) => return resp,
-            };
-
-            let raw_q = query.q.as_deref().unwrap_or("");
-            if raw_q.trim().is_empty() {
-                let resp =
-                    (StatusCode::FOUND, [(header::LOCATION, "/".to_string())]).into_response();
-                return with_set_cookie(resp, refreshed_cookie);
-            }
-
-            let full_path = uri
-                .path_and_query()
-                .map(|pq| pq.as_str())
-                .unwrap_or_else(|| uri.path());
-            let trimmed_start = raw_q.trim_start();
-            let (link_key, decoded_rest) = match trimmed_start.find(' ') {
-                Some(idx) => (&trimmed_start[..idx], &trimmed_start[idx + 1..]),
-                None => (trimmed_start, ""),
-            };
-            let rest_for_cookie = utf8_percent_encode(decoded_rest, NON_ALPHANUMERIC).to_string();
-
-            resolve_and_redirect(
-                &state,
-                &user,
-                refreshed_cookie,
-                full_path,
-                trimmed_start,
-                link_key,
-                decoded_rest,
-                &rest_for_cookie,
-            )
-            .await
-        }
-        Some("getLinks") => {
-            let (user, refreshed_cookie) = match authenticate_session(&state, &headers).await {
-                Ok(Some(auth_res)) => auth_res,
-                Ok(None) => return unauthorized_json(&state),
-                Err(resp) => return resp,
-            };
-            match state.db.list_links(user.user_id).await {
-                Ok(payload) => {
-                    let resp = (StatusCode::OK, Json(payload)).into_response();
-                    with_set_cookie(resp, refreshed_cookie)
-                }
-                Err(err) => {
-                    eprintln!("Database error listing links: {err}");
-                    json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
-                }
-            }
-        }
-        Some("suggestLinks") => {
-            let (user, refreshed_cookie) = match authenticate_session(&state, &headers).await {
-                Ok(Some(auth_res)) => auth_res,
-                Ok(None) => return unauthorized_json(&state),
-                Err(resp) => return resp,
-            };
-            let keyword = query.keyword.as_deref().unwrap_or("").trim();
-            if keyword.is_empty() {
-                let resp = (StatusCode::OK, Json(json!({ "suggestions": [] }))).into_response();
-                return with_set_cookie(resp, refreshed_cookie);
-            }
-            match state
-                .db
-                .find_similar_link_candidates(user.user_id, keyword, SUGGEST_CANDIDATE_LIMIT)
-                .await
-            {
-                Ok(candidates) => {
-                    let suggestions =
-                        similarity::rank_suggestions(keyword, candidates, SUGGEST_RESULT_LIMIT);
-                    let resp =
-                        (StatusCode::OK, Json(json!({ "suggestions": suggestions }))).into_response();
-                    with_set_cookie(resp, refreshed_cookie)
-                }
-                Err(err) => {
-                    eprintln!("Database error suggesting links for '{keyword}': {err}");
-                    json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
-                }
-            }
-        }
-        Some("getConfig") => {
-            let (user, refreshed_cookie) = match authenticate_session(&state, &headers).await {
-                Ok(Some(auth_res)) => auth_res,
-                Ok(None) => return unauthorized_json(&state),
-                Err(resp) => return resp,
-            };
-            match state.db.get_user_config(user.user_id).await {
-                Ok(cfg) => {
-                    let resp = (
-                        StatusCode::OK,
-                        Json(json!({
-                            "fallbackSearchUrl": cfg.fallback_search_url.unwrap_or_default(),
-                            "fallbackSuggestionsUrl": cfg.fallback_suggestions_url.unwrap_or_default(),
-                        })),
-                    )
-                        .into_response();
-                    with_set_cookie(resp, refreshed_cookie)
-                }
-                Err(err) => {
-                    eprintln!("Database error loading user config: {err}");
-                    json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
-                }
-            }
-        }
-        Some("opensearch") => {
-            let origin = opensearch::resolve_public_origin(
-                state.public_url.as_deref(),
-                &headers,
-                state.secure_cookie,
-            );
-            let (access_secret, refreshed_cookie) = if let Some(raw_s) = query.s.as_deref() {
-                let valid = authenticate_access_secret(&state, raw_s)
-                    .await
-                    .map(|_| raw_s.trim().to_string());
-                (valid, None)
-            } else if let Ok(Some((user, cookie))) = authenticate_session(&state, &headers).await {
-                let secret = match state.db.ensure_user_access_secret(user.user_id).await {
-                    Ok(s) => Some(s),
-                    Err(err) => {
-                        eprintln!("Database error ensuring user access_secret: {err}");
-                        None
-                    }
-                };
-                (secret, Some(cookie))
-            } else {
-                (None, None)
-            };
-
-            let xml = opensearch::render_opensearch_xml(&origin, access_secret.as_deref());
-            let resp = (
-                StatusCode::OK,
-                [(
-                    header::CONTENT_TYPE,
-                    "application/opensearchdescription+xml; charset=utf-8",
-                )],
-                xml,
-            )
-                .into_response();
-            match refreshed_cookie {
-                Some(cookie) => with_set_cookie(resp, cookie),
-                None => resp,
-            }
-        }
-        Some("opensearchSuggest") => {
-            let raw_q = query.q.as_deref().unwrap_or("");
-            let trimmed_q = raw_q.trim();
-            let make_suggest_resp = |suggestions: Vec<String>| {
-                let body = serde_json::to_string(&json!([raw_q, suggestions]))
-                    .unwrap_or_else(|_| "[\"\",[]]".to_string());
-                (
-                    StatusCode::OK,
-                    [(
-                        header::CONTENT_TYPE,
-                        "application/x-suggestions+json; charset=utf-8",
-                    )],
-                    body,
-                )
-                    .into_response()
-            };
-
-            let (user, refreshed_cookie) = if let Some(raw_s) = query.s.as_deref() {
-                match authenticate_access_secret(&state, raw_s).await {
-                    Some(user) => (user, None),
-                    None => return make_suggest_resp(Vec::new()),
-                }
-            } else {
-                match authenticate_session(&state, &headers).await {
-                    Ok(Some((user, cookie))) => (user, Some(cookie)),
-                    Ok(None) | Err(_) => return make_suggest_resp(Vec::new()),
-                }
-            };
-
-            let finish = |resp: Response| match refreshed_cookie {
-                Some(cookie) => with_set_cookie(resp, cookie),
-                None => resp,
-            };
-
-            if trimmed_q.is_empty() {
-                return finish(make_suggest_resp(Vec::new()));
-            }
-
-            let user_cfg = state
-                .db
-                .get_user_config(user.user_id)
-                .await
-                .unwrap_or_default();
-            let is_single_token = !trimmed_q.chars().any(char::is_whitespace);
-
-            let suggestions = if is_single_token {
-                let db_fut = state.db.find_similar_link_candidates(
-                    user.user_id,
-                    trimmed_q,
-                    SUGGEST_CANDIDATE_LIMIT,
-                );
-                let upstream_fut = async {
-                    match user_cfg.fallback_suggestions_url.as_deref() {
-                        Some(template) => {
-                            opensearch::fetch_upstream_suggestions(
-                                &state.http_client,
-                                template,
-                                trimmed_q,
-                            )
-                            .await
-                        }
-                        None => Vec::new(),
-                    }
-                };
-                let (db_res, upstream) = tokio::join!(db_fut, upstream_fut);
-                let golink_keywords = match db_res {
-                    Ok(candidates) => similarity::rank_autocomplete_keywords(
-                        trimmed_q,
-                        candidates,
-                        OPENSEARCH_GOLINKS_LIMIT,
-                    ),
-                    Err(err) => {
-                        eprintln!("Database error suggesting opensearch links for '{trimmed_q}': {err}");
-                        Vec::new()
-                    }
-                };
-                opensearch::blend_suggestions(golink_keywords, upstream, OPENSEARCH_TOTAL_LIMIT)
-            } else {
-                match user_cfg.fallback_suggestions_url.as_deref() {
-                    Some(template) => {
-                        let upstream = opensearch::fetch_upstream_suggestions(
-                            &state.http_client,
-                            template,
-                            trimmed_q,
-                        )
-                        .await;
-                        opensearch::blend_suggestions(Vec::new(), upstream, OPENSEARCH_TOTAL_LIMIT)
-                    }
-                    None => Vec::new(),
-                }
-            };
-
-            finish(make_suggest_resp(suggestions))
-        }
-        Some(_) => json_error(StatusCode::BAD_REQUEST, "Unknown action"),
     }
 }
 
-async fn handle_root_post(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(query): Query<ActionQuery>,
-    body: Bytes,
-) -> Response {
-    let action = match query.action.as_deref() {
-        Some(a) => a,
-        None => return json_error(StatusCode::BAD_REQUEST, "Missing action parameter"),
-    };
-
-    match action {
-        "login" => {
-            let active_user_id = match state.auth_mode {
-                AuthMode::SingleUser { active_user_id } => active_user_id,
-                AuthMode::Oidc(_) => {
-                    return json_error(
-                        StatusCode::FORBIDDEN,
-                        "Password login is disabled when OIDC is enabled.",
-                    );
-                }
-            };
-
-            let req: LoginRequest = match serde_json::from_slice(&body) {
-                Ok(v) => v,
-                Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON payload"),
-            };
-
-            let user = match load_single_user(&state, active_user_id).await {
-                Ok(u) => u,
-                Err(resp) => return resp,
-            };
-            let candidate = auth::derive_auth_token(&req.secret);
-            if !auth::constant_time_eq(&candidate, &user.user_secret) {
-                return json_error(StatusCode::UNAUTHORIZED, "Invalid secret.");
-            }
-
-            let cookie = issue_session_cookie(&state, &user);
-            let resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
-            with_set_cookie(resp, cookie)
-        }
-        "saveLink" => {
-            let (user, refreshed_cookie) = match authenticate_session(&state, &headers).await {
-                Ok(Some(auth_res)) => auth_res,
-                Ok(None) => return unauthorized_json(&state),
-                Err(resp) => return resp,
-            };
-
-            let req: SaveLinkRequest = match serde_json::from_slice(&body) {
-                Ok(v) => v,
-                Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON payload"),
-            };
-
-            let key = req.key.trim().to_string();
-            let target = req.target.trim().to_string();
-            if let Err(msg) = validate_link_key(&key) {
-                return json_error(StatusCode::BAD_REQUEST, msg);
-            }
-            if let Err(msg) = validate_link_target(&target) {
-                return json_error(StatusCode::BAD_REQUEST, msg);
-            }
-
-            let tags = match normalize_and_validate_tags(&req.tags) {
-                Ok(t) => t,
-                Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
-            };
-
-            match state
-                .db
-                .save_link(
-                    user.user_id,
-                    req.original_key.as_deref(),
-                    &key,
-                    &target,
-                    &tags,
-                )
-                .await
-            {
-                Ok(payload) => {
-                    let resp = (StatusCode::OK, Json(payload)).into_response();
-                    with_set_cookie(resp, refreshed_cookie)
-                }
-                Err(err) => {
-                    eprintln!("Database error saving link: {err}");
-                    json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
-                }
-            }
-        }
-        "deleteLink" => {
-            let (user, refreshed_cookie) = match authenticate_session(&state, &headers).await {
-                Ok(Some(auth_res)) => auth_res,
-                Ok(None) => return unauthorized_json(&state),
-                Err(resp) => return resp,
-            };
-
-            let req: DeleteLinkRequest = match serde_json::from_slice(&body) {
-                Ok(v) => v,
-                Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON payload"),
-            };
-
-            let key = req.key.trim();
-            if key.is_empty() {
-                return json_error(StatusCode::BAD_REQUEST, "Keyword must not be empty.");
-            }
-
-            match state.db.delete_link(user.user_id, key).await {
-                Ok(Some(payload)) => {
-                    let resp = (StatusCode::OK, Json(payload)).into_response();
-                    with_set_cookie(resp, refreshed_cookie)
-                }
-                Ok(None) => json_error(StatusCode::NOT_FOUND, "Link not found."),
-                Err(err) => {
-                    eprintln!("Database error deleting link: {err}");
-                    json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
-                }
-            }
-        }
-        "saveConfig" => {
-            let (user, refreshed_cookie) = match authenticate_session(&state, &headers).await {
-                Ok(Some(auth_res)) => auth_res,
-                Ok(None) => return unauthorized_json(&state),
-                Err(resp) => return resp,
-            };
-
-            let req: SaveConfigRequest = match serde_json::from_slice(&body) {
-                Ok(v) => v,
-                Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON payload"),
-            };
-
-            let validated_search = match validate_fallback_search_url(&req.fallback_search_url) {
-                Ok(v) => v,
-                Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
-            };
-            let validated_suggestions = match validate_template_url(
-                &req.fallback_suggestions_url,
-                "Fallback suggestions URL",
-            ) {
-                Ok(v) => v,
-                Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
-            };
-
-            match state
-                .db
-                .save_user_config(
-                    user.user_id,
-                    validated_search.as_deref(),
-                    validated_suggestions.as_deref(),
-                )
-                .await
-            {
-                Ok(cfg) => {
-                    let resp = (
-                        StatusCode::OK,
-                        Json(json!({
-                            "fallbackSearchUrl": cfg.fallback_search_url.unwrap_or_default(),
-                            "fallbackSuggestionsUrl": cfg.fallback_suggestions_url.unwrap_or_default(),
-                        })),
-                    )
-                        .into_response();
-                    with_set_cookie(resp, refreshed_cookie)
-                }
-                Err(err) => {
-                    eprintln!("Database error saving user config: {err}");
-                    json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
-                }
-            }
-        }
-        _ => json_error(StatusCode::BAD_REQUEST, "Unknown action"),
-    }
-}
-
-async fn handle_redirect(
+async fn handle_search(
     State(state): State<AppState>,
     headers: HeaderMap,
     uri: Uri,
+    Query(query): Query<SearchQuery>,
 ) -> Response {
     let (user, refreshed_cookie) = match authenticate_session(&state, &headers).await {
         Ok(Some(auth_res)) => auth_res,
@@ -1016,36 +612,446 @@ async fn handle_redirect(
         Err(resp) => return resp,
     };
 
-    let full_path = uri
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or_else(|| uri.path());
-    let trimmed = uri.path().strip_prefix('/').unwrap_or(uri.path());
-    if trimmed.is_empty() {
+    let raw_q = query.q.as_deref().unwrap_or("");
+    if raw_q.trim().is_empty() {
         let resp = (StatusCode::FOUND, [(header::LOCATION, "/".to_string())]).into_response();
         return with_set_cookie(resp, refreshed_cookie);
     }
 
-    let (link_key_raw, rest_raw) = split_link_and_rest(trimmed);
-    let link_key = percent_decode_str(link_key_raw).decode_utf8_lossy();
-    let decoded_rest = percent_decode_str(rest_raw).decode_utf8_lossy();
-    let raw_input = match uri.query() {
-        Some(q) => format!("{trimmed}?{q}"),
-        None => trimmed.to_string(),
+    let full_path = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| uri.path());
+    let trimmed_start = raw_q.trim_start();
+    let (link_key, decoded_rest) = match trimmed_start.find(' ') {
+        Some(idx) => (&trimmed_start[..idx], &trimmed_start[idx + 1..]),
+        None => (trimmed_start, ""),
     };
-    let decoded_full_input = percent_decode_str(&raw_input).decode_utf8_lossy();
+    let rest_for_cookie = utf8_percent_encode(decoded_rest, NON_ALPHANUMERIC).to_string();
 
     resolve_and_redirect(
         &state,
         &user,
         refreshed_cookie,
         full_path,
-        decoded_full_input.as_ref(),
-        link_key.as_ref(),
-        decoded_rest.as_ref(),
-        rest_raw,
+        trimmed_start,
+        link_key,
+        decoded_rest,
+        &rest_for_cookie,
     )
     .await
+}
+
+async fn handle_get_links(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let (user, refreshed_cookie) = match authenticate_session(&state, &headers).await {
+        Ok(Some(auth_res)) => auth_res,
+        Ok(None) => return unauthorized_json(&state),
+        Err(resp) => return resp,
+    };
+    match state.db.list_links(user.user_id).await {
+        Ok(payload) => {
+            let resp = (StatusCode::OK, Json(payload)).into_response();
+            with_set_cookie(resp, refreshed_cookie)
+        }
+        Err(err) => {
+            eprintln!("Database error listing links: {err}");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
+        }
+    }
+}
+
+async fn handle_suggest_links(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<SuggestLinksQuery>,
+) -> Response {
+    let (user, refreshed_cookie) = match authenticate_session(&state, &headers).await {
+        Ok(Some(auth_res)) => auth_res,
+        Ok(None) => return unauthorized_json(&state),
+        Err(resp) => return resp,
+    };
+    let keyword = query.keyword.as_deref().unwrap_or("").trim();
+    if keyword.is_empty() {
+        let resp = (StatusCode::OK, Json(json!({ "suggestions": [] }))).into_response();
+        return with_set_cookie(resp, refreshed_cookie);
+    }
+    match state
+        .db
+        .find_similar_link_candidates(user.user_id, keyword, SUGGEST_CANDIDATE_LIMIT)
+        .await
+    {
+        Ok(candidates) => {
+            let suggestions =
+                similarity::rank_suggestions(keyword, candidates, SUGGEST_RESULT_LIMIT);
+            let resp =
+                (StatusCode::OK, Json(json!({ "suggestions": suggestions }))).into_response();
+            with_set_cookie(resp, refreshed_cookie)
+        }
+        Err(err) => {
+            eprintln!("Database error suggesting links for '{keyword}': {err}");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
+        }
+    }
+}
+
+async fn handle_get_config(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let (user, refreshed_cookie) = match authenticate_session(&state, &headers).await {
+        Ok(Some(auth_res)) => auth_res,
+        Ok(None) => return unauthorized_json(&state),
+        Err(resp) => return resp,
+    };
+    match state.db.get_user_config(user.user_id).await {
+        Ok(cfg) => {
+            let resp = (
+                StatusCode::OK,
+                Json(json!({
+                    "fallbackSearchUrl": cfg.fallback_search_url.unwrap_or_default(),
+                    "fallbackSuggestionsUrl": cfg.fallback_suggestions_url.unwrap_or_default(),
+                })),
+            )
+                .into_response();
+            with_set_cookie(resp, refreshed_cookie)
+        }
+        Err(err) => {
+            eprintln!("Database error loading user config: {err}");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
+        }
+    }
+}
+
+async fn handle_opensearch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<OpenSearchQuery>,
+) -> Response {
+    let origin = opensearch::resolve_public_origin(
+        state.public_url.as_deref(),
+        &headers,
+        state.secure_cookie,
+    );
+    let (access_secret, refreshed_cookie) = if let Some(raw_s) = query.s.as_deref() {
+        let valid = authenticate_access_secret(&state, raw_s)
+            .await
+            .map(|_| raw_s.trim().to_string());
+        (valid, None)
+    } else if let Ok(Some((user, cookie))) = authenticate_session(&state, &headers).await {
+        let secret = match state.db.ensure_user_access_secret(user.user_id).await {
+            Ok(s) => Some(s),
+            Err(err) => {
+                eprintln!("Database error ensuring user access_secret: {err}");
+                None
+            }
+        };
+        (secret, Some(cookie))
+    } else {
+        (None, None)
+    };
+
+    let xml = opensearch::render_opensearch_xml(&origin, access_secret.as_deref());
+    let resp = (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "application/opensearchdescription+xml; charset=utf-8",
+        )],
+        xml,
+    )
+        .into_response();
+    match refreshed_cookie {
+        Some(cookie) => with_set_cookie(resp, cookie),
+        None => resp,
+    }
+}
+
+async fn handle_opensearch_suggest(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<OpenSearchSuggestQuery>,
+) -> Response {
+    let raw_q = query.q.as_deref().unwrap_or("");
+    let trimmed_q = raw_q.trim();
+    let make_suggest_resp = |suggestions: Vec<String>| {
+        let body = serde_json::to_string(&json!([raw_q, suggestions]))
+            .unwrap_or_else(|_| "[\"\",[]]".to_string());
+        (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                "application/x-suggestions+json; charset=utf-8",
+            )],
+            body,
+        )
+            .into_response()
+    };
+
+    let (user, refreshed_cookie) = if let Some(raw_s) = query.s.as_deref() {
+        match authenticate_access_secret(&state, raw_s).await {
+            Some(user) => (user, None),
+            None => return make_suggest_resp(Vec::new()),
+        }
+    } else {
+        match authenticate_session(&state, &headers).await {
+            Ok(Some((user, cookie))) => (user, Some(cookie)),
+            Ok(None) | Err(_) => return make_suggest_resp(Vec::new()),
+        }
+    };
+
+    let finish = |resp: Response| match refreshed_cookie {
+        Some(cookie) => with_set_cookie(resp, cookie),
+        None => resp,
+    };
+
+    if trimmed_q.is_empty() {
+        return finish(make_suggest_resp(Vec::new()));
+    }
+
+    let user_cfg = state
+        .db
+        .get_user_config(user.user_id)
+        .await
+        .unwrap_or_default();
+    let is_single_token = !trimmed_q.chars().any(char::is_whitespace);
+
+    let suggestions = if is_single_token {
+        let db_fut = state.db.find_similar_link_candidates(
+            user.user_id,
+            trimmed_q,
+            SUGGEST_CANDIDATE_LIMIT,
+        );
+        let upstream_fut = async {
+            match user_cfg.fallback_suggestions_url.as_deref() {
+                Some(template) => {
+                    opensearch::fetch_upstream_suggestions(
+                        &state.http_client,
+                        template,
+                        trimmed_q,
+                    )
+                    .await
+                }
+                None => Vec::new(),
+            }
+        };
+        let (db_res, upstream) = tokio::join!(db_fut, upstream_fut);
+        let golink_keywords = match db_res {
+            Ok(candidates) => similarity::rank_autocomplete_keywords(
+                trimmed_q,
+                candidates,
+                OPENSEARCH_GOLINKS_LIMIT,
+            ),
+            Err(err) => {
+                eprintln!("Database error suggesting opensearch links for '{trimmed_q}': {err}");
+                Vec::new()
+            }
+        };
+        opensearch::blend_suggestions(golink_keywords, upstream, OPENSEARCH_TOTAL_LIMIT)
+    } else {
+        match user_cfg.fallback_suggestions_url.as_deref() {
+            Some(template) => {
+                let upstream = opensearch::fetch_upstream_suggestions(
+                    &state.http_client,
+                    template,
+                    trimmed_q,
+                )
+                .await;
+                opensearch::blend_suggestions(Vec::new(), upstream, OPENSEARCH_TOTAL_LIMIT)
+            }
+            None => Vec::new(),
+        }
+    };
+
+    finish(make_suggest_resp(suggestions))
+}
+
+async fn handle_login(State(state): State<AppState>, body: Bytes) -> Response {
+    let active_user_id = match state.auth_mode {
+        AuthMode::SingleUser { active_user_id } => active_user_id,
+        AuthMode::Oidc(_) => {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "Password login is disabled when OIDC is enabled.",
+            );
+        }
+    };
+
+    let req: LoginRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON payload"),
+    };
+
+    let user = match load_single_user(&state, active_user_id).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let candidate = auth::derive_auth_token(&req.secret);
+    if !auth::constant_time_eq(&candidate, &user.user_secret) {
+        return json_error(StatusCode::UNAUTHORIZED, "Invalid secret.");
+    }
+
+    let cookie = issue_session_cookie(&state, &user);
+    let resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    with_set_cookie(resp, cookie)
+}
+
+async fn handle_save_link(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (user, refreshed_cookie) = match authenticate_session(&state, &headers).await {
+        Ok(Some(auth_res)) => auth_res,
+        Ok(None) => return unauthorized_json(&state),
+        Err(resp) => return resp,
+    };
+
+    let req: SaveLinkRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON payload"),
+    };
+
+    let key = req.key.trim().to_string();
+    let target = req.target.trim().to_string();
+    if let Err(msg) = validate_link_key(&key) {
+        return json_error(StatusCode::BAD_REQUEST, msg);
+    }
+    if let Err(msg) = validate_link_target(&target) {
+        return json_error(StatusCode::BAD_REQUEST, msg);
+    }
+
+    let tags = match normalize_and_validate_tags(&req.tags) {
+        Ok(t) => t,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+
+    match state
+        .db
+        .save_link(
+            user.user_id,
+            req.original_key.as_deref(),
+            &key,
+            &target,
+            &tags,
+        )
+        .await
+    {
+        Ok(payload) => {
+            let resp = (StatusCode::OK, Json(payload)).into_response();
+            with_set_cookie(resp, refreshed_cookie)
+        }
+        Err(err) => {
+            eprintln!("Database error saving link: {err}");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
+        }
+    }
+}
+
+async fn handle_delete_link(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (user, refreshed_cookie) = match authenticate_session(&state, &headers).await {
+        Ok(Some(auth_res)) => auth_res,
+        Ok(None) => return unauthorized_json(&state),
+        Err(resp) => return resp,
+    };
+
+    let req: DeleteLinkRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON payload"),
+    };
+
+    let key = req.key.trim();
+    if key.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Keyword must not be empty.");
+    }
+
+    match state.db.delete_link(user.user_id, key).await {
+        Ok(Some(payload)) => {
+            let resp = (StatusCode::OK, Json(payload)).into_response();
+            with_set_cookie(resp, refreshed_cookie)
+        }
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "Link not found."),
+        Err(err) => {
+            eprintln!("Database error deleting link: {err}");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
+        }
+    }
+}
+
+async fn handle_save_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (user, refreshed_cookie) = match authenticate_session(&state, &headers).await {
+        Ok(Some(auth_res)) => auth_res,
+        Ok(None) => return unauthorized_json(&state),
+        Err(resp) => return resp,
+    };
+
+    let req: SaveConfigRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON payload"),
+    };
+
+    let validated_search = match validate_fallback_search_url(&req.fallback_search_url) {
+        Ok(v) => v,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let validated_suggestions = match validate_template_url(
+        &req.fallback_suggestions_url,
+        "Fallback suggestions URL",
+    ) {
+        Ok(v) => v,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+
+    match state
+        .db
+        .save_user_config(
+            user.user_id,
+            validated_search.as_deref(),
+            validated_suggestions.as_deref(),
+        )
+        .await
+    {
+        Ok(cfg) => {
+            let resp = (
+                StatusCode::OK,
+                Json(json!({
+                    "fallbackSearchUrl": cfg.fallback_search_url.unwrap_or_default(),
+                    "fallbackSuggestionsUrl": cfg.fallback_suggestions_url.unwrap_or_default(),
+                })),
+            )
+                .into_response();
+            with_set_cookie(resp, refreshed_cookie)
+        }
+        Err(err) => {
+            eprintln!("Database error saving user config: {err}");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
+        }
+    }
+}
+
+async fn handle_fallback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    match authenticate_session(&state, &headers).await {
+        Ok(Some((_user, refreshed_cookie))) => {
+            with_set_cookie(json_error(StatusCode::NOT_FOUND, "Not found"), refreshed_cookie)
+        }
+        Ok(None) => {
+            if let AuthMode::Oidc(oidc) = &state.auth_mode {
+                let next = sanitize_next_path(uri.path_and_query().map(|pq| pq.as_str()));
+                redirect_to_oidc_login(&state, oidc, &next).await
+            } else {
+                unauthorized_json(&state)
+            }
+        }
+        Err(resp) => resp,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1165,21 +1171,6 @@ fn build_fallback_redirect_target(fallback_template: &str, decoded_input: &str) 
     fallback_template.replace("%s", &encoded_input)
 }
 
-/// Splits the request path on the first space separator (`%20` or literal space).
-fn split_link_and_rest(trimmed: &str) -> (&str, &str) {
-    const SEPARATORS: [&str; 2] = ["%20", " "];
-
-    let earliest = SEPARATORS
-        .iter()
-        .filter_map(|sep| trimmed.find(sep).map(|idx| (idx, sep.len())))
-        .min_by_key(|&(idx, _)| idx);
-
-    match earliest {
-        Some((idx, len)) => (&trimmed[..idx], &trimmed[idx + len..]),
-        None => (trimmed, ""),
-    }
-}
-
 async fn handle_favicon_ico() -> Response {
     (
         StatusCode::OK,
@@ -1205,11 +1196,24 @@ async fn handle_favicon_png() -> Response {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    let api_router = Router::new()
+        .route("/getLinks", get(handle_get_links))
+        .route("/suggestLinks", get(handle_suggest_links))
+        .route("/getConfig", get(handle_get_config))
+        .route("/login", post(handle_login))
+        .route("/saveLink", post(handle_save_link))
+        .route("/deleteLink", post(handle_delete_link))
+        .route("/saveConfig", post(handle_save_config));
+
     Router::new()
-        .route("/", get(handle_root_get).post(handle_root_post))
+        .route("/", get(handle_root_get))
         .route("/favicon.ico", get(handle_favicon_ico))
         .route("/favicon.png", get(handle_favicon_png))
-        .fallback(get(handle_redirect))
+        .route("/g", get(handle_search))
+        .route("/o", get(handle_opensearch))
+        .route("/s", get(handle_opensearch_suggest))
+        .nest("/a", api_router)
+        .fallback(handle_fallback)
         .layer(middleware::from_fn(add_security_headers))
         .with_state(state)
 }
@@ -1483,7 +1487,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/google/use%20curl/wget")
+                    .uri("/g?q=google%2Fuse%20curl%2Fwget")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1496,13 +1500,13 @@ mod tests {
                 .headers()
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok()),
-            Some("/?next=%2Fgoogle%2Fuse%2520curl%2Fwget")
+            Some("/?next=%2Fg%3Fq%3Dgoogle%252Fuse%2520curl%252Fwget")
         );
 
         let api_resp = app
             .oneshot(
                 Request::builder()
-                    .uri("/?action=getLinks")
+                    .uri("/a/getLinks")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1522,7 +1526,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=login")
+                    .uri("/a/login")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"secret":"wrong"}"#))
                     .unwrap(),
@@ -1536,7 +1540,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=login")
+                    .uri("/a/login")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"secret":"someSuperSecretValue"}"#))
                     .unwrap(),
@@ -1574,72 +1578,72 @@ mod tests {
 
         let cases = [
             (
-                "/google%20use%20curl/wget",
+                "/g?q=google%20use%20curl/wget",
                 Some("https://www.google.com/search?q=use+curl%2Fwget"),
                 StatusCode::FOUND,
             ),
             (
-                "/google/use%20curl/wget",
+                "/g?q=google/use%20curl/wget",
                 Some("/#/edit/google%2Fuse"),
                 StatusCode::FOUND,
             ),
             (
-                "/key1/subitem%20something%20else",
+                "/g?q=key1/subitem%20something%20else",
                 Some("https://example.com/search?q=something+else"),
                 StatusCode::FOUND,
             ),
             (
-                "/key1%2Fsubitem%20something%20else",
+                "/g?q=key1%2Fsubitem%20something%20else",
                 Some("https://example.com/search?q=something+else"),
                 StatusCode::FOUND,
             ),
             (
-                "/key1/subitem",
+                "/g?q=key1/subitem",
                 Some("https://example.com/search?q="),
                 StatusCode::FOUND,
             ),
             (
-                "/google%20",
+                "/g?q=google%20",
                 Some("https://www.google.com/search?q="),
                 StatusCode::FOUND,
             ),
             (
-                "/docs%20extra",
+                "/g?q=docs%20extra",
                 Some("https://docs.example.com"),
                 StatusCode::FOUND,
             ),
             (
-                "/google",
+                "/g?q=google",
                 Some("https://www.google.com/search?q="),
                 StatusCode::FOUND,
             ),
             (
-                "/google/",
+                "/g?q=google/",
                 Some("/#/edit/google%2F"),
                 StatusCode::FOUND,
             ),
             (
-                "/docs",
+                "/g?q=docs",
                 Some("https://docs.example.com"),
                 StatusCode::FOUND,
             ),
             (
-                "/docs/",
+                "/g?q=docs/",
                 Some("/#/edit/docs%2F"),
                 StatusCode::FOUND,
             ),
             (
-                "/docs/extra/segments",
+                "/g?q=docs/extra/segments",
                 Some("/#/edit/docs%2Fextra%2Fsegments"),
                 StatusCode::FOUND,
             ),
             (
-                "/m%201",
+                "/g?q=m%201",
                 Some("https://www.google.com/maps/preview?authuser=1"),
                 StatusCode::FOUND,
             ),
             ("/", None, StatusCode::OK),
-            ("/newLink", Some("/#/edit/newLink"), StatusCode::FOUND),
+            ("/g?q=newLink", Some("/#/edit/newLink"), StatusCode::FOUND),
         ];
 
         for (path, expected_loc, expected_status) in cases {
@@ -1680,7 +1684,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/?action=getLinks")
+                    .uri("/a/getLinks")
                     .header(header::COOKIE, &cookie_hdr)
                     .body(Body::empty())
                     .unwrap(),
@@ -1703,7 +1707,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveLink")
+                    .uri("/a/saveLink")
                     .header(header::COOKIE, &cookie_hdr)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -1721,7 +1725,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveLink")
+                    .uri("/a/saveLink")
                     .header(header::COOKIE, &cookie_hdr)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -1739,7 +1743,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveLink")
+                    .uri("/a/saveLink")
                     .header(header::COOKIE, &cookie_hdr)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -1757,7 +1761,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=deleteLink")
+                    .uri("/a/deleteLink")
                     .header(header::COOKIE, &cookie_hdr)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"key":"github"}"#))
@@ -1772,7 +1776,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=deleteLink")
+                    .uri("/a/deleteLink")
                     .header(header::COOKIE, &cookie_hdr)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"key":"m"}"#))
@@ -1818,7 +1822,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveLink")
+                    .uri("/a/saveLink")
                     .header(header::COOKIE, &cookie_hdr)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -1840,7 +1844,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveLink")
+                    .uri("/a/saveLink")
                     .header(header::COOKIE, &cookie_hdr)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -1862,7 +1866,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveLink")
+                    .uri("/a/saveLink")
                     .header(header::COOKIE, &cookie_hdr)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -1890,7 +1894,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveLink")
+                    .uri("/a/saveLink")
                     .header(header::COOKIE, &cookie_hdr)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -1908,7 +1912,7 @@ mod tests {
                 .oneshot(
                     Request::builder()
                         .method("POST")
-                        .uri("/?action=saveLink")
+                        .uri("/a/saveLink")
                         .header(header::COOKIE, &cookie_hdr)
                         .header(header::CONTENT_TYPE, "application/json")
                         .body(Body::from(
@@ -1930,26 +1934,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn split_link_and_rest_splits_on_spaces_only() {
-        assert_eq!(
-            split_link_and_rest("key1/subitem something else"),
-            ("key1/subitem", "something else")
-        );
-        assert_eq!(
-            split_link_and_rest("key1/subitem%20something%20else"),
-            ("key1/subitem", "something%20else")
-        );
-        assert_eq!(
-            split_link_and_rest("key1/subitem"),
-            ("key1/subitem", "")
-        );
-        assert_eq!(
-            split_link_and_rest("key1%2Fsubitem%20a/b"),
-            ("key1%2Fsubitem", "a/b")
-        );
-    }
-
     #[tokio::test]
     async fn redirect_returns_500_with_security_headers_on_db_error() {
         let (state, _dir) = test_state(false).await;
@@ -1964,7 +1948,7 @@ mod tests {
         let resp = app
             .oneshot(
                 Request::builder()
-                    .uri("/google")
+                    .uri("/g?q=google")
                     .header(header::COOKIE, &cookie_hdr)
                     .body(Body::empty())
                     .unwrap(),
@@ -1991,7 +1975,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/docs")
+                    .uri("/g?q=docs")
                     .header(header::COOKIE, &old_cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -2005,13 +1989,13 @@ mod tests {
                 .headers()
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok()),
-            Some("/?next=%2Fdocs")
+            Some("/?next=%2Fg%3Fq%3Ddocs")
         );
 
         let new_resp = app
             .oneshot(
                 Request::builder()
-                    .uri("/docs")
+                    .uri("/g?q=docs")
                     .header(header::COOKIE, &new_cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -2054,8 +2038,8 @@ mod tests {
 
         let app = build_router(state);
 
-        // Sliding window refreshes Set-Cookie with exp > old_exp on getLinks and /docs
-        for uri in ["/?action=getLinks", "/docs"] {
+        // Sliding window refreshes Set-Cookie with exp > old_exp on getLinks and /g?q=docs
+        for uri in ["/a/getLinks", "/g?q=docs"] {
             let resp = app
                 .clone()
                 .oneshot(
@@ -2090,7 +2074,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/?action=getLinks")
+                    .uri("/a/getLinks")
                     .header(header::COOKIE, format!("golinks_auth={expired_jwt}"))
                     .body(Body::empty())
                     .unwrap(),
@@ -2103,7 +2087,7 @@ mod tests {
         let bob_api = app
             .oneshot(
                 Request::builder()
-                    .uri("/?action=getLinks")
+                    .uri("/a/getLinks")
                     .header(header::COOKIE, format!("golinks_auth={bob_jwt}"))
                     .body(Body::empty())
                     .unwrap(),
@@ -2189,12 +2173,12 @@ mod tests {
                 .starts_with(&format!("{}/authorize", server.issuer_url))
         );
 
-        // GET /?action=getLinks returns 401 with oidcEnabled: true
+        // GET /a/getLinks returns 401 with oidcEnabled: true
         let api_resp = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/?action=getLinks")
+                    .uri("/a/getLinks")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2205,12 +2189,12 @@ mod tests {
             serde_json::from_str(&body_text(api_resp).await).unwrap();
         assert_eq!(api_body["oidcEnabled"], true);
 
-        // POST /?action=login is disabled (403)
+        // POST /a/login is disabled (403)
         let login_resp = app
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=login")
+                    .uri("/a/login")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"secret":"anything"}"#))
                     .unwrap(),
@@ -2336,7 +2320,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveLink")
+                    .uri("/a/saveLink")
                     .header(header::COOKIE, &alice_cookie)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -2354,7 +2338,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveLink")
+                    .uri("/a/saveLink")
                     .header(header::COOKIE, &bob_cookie)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -2370,7 +2354,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/docs")
+                    .uri("/g?q=docs")
                     .header(header::COOKIE, &alice_cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -2386,7 +2370,7 @@ mod tests {
         let bob_go = app
             .oneshot(
                 Request::builder()
-                    .uri("/docs")
+                    .uri("/g?q=docs")
                     .header(header::COOKIE, &bob_cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -2558,7 +2542,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveLink")
+                    .uri("/a/saveLink")
                     .header(header::COOKIE, &cookie_hdr)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -2585,7 +2569,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/gh%20rust")
+                    .uri("/g?q=gh%20rust")
                     .header(header::COOKIE, &cookie_hdr)
                     .body(Body::empty())
                     .unwrap(),
@@ -2604,7 +2588,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveLink")
+                    .uri("/a/saveLink")
                     .header(header::COOKIE, &cookie_hdr)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -2628,7 +2612,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveLink")
+                    .uri("/a/saveLink")
                     .header(header::COOKIE, &cookie_hdr)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -2650,7 +2634,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveLink")
+                    .uri("/a/saveLink")
                     .header(header::COOKIE, &cookie_hdr)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -2704,7 +2688,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveLink")
+                    .uri("/a/saveLink")
                     .header(header::COOKIE, &alice_cookie)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -2721,7 +2705,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveLink")
+                    .uri("/a/saveLink")
                     .header(header::COOKIE, &bob_cookie)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -2739,7 +2723,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=deleteLink")
+                    .uri("/a/deleteLink")
                     .header(header::COOKIE, &alice_cookie)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"key":"docs"}"#))
@@ -2755,7 +2739,7 @@ mod tests {
         let bob_get = app
             .oneshot(
                 Request::builder()
-                    .uri("/?action=getLinks")
+                    .uri("/a/getLinks")
                     .header(header::COOKIE, &bob_cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -2832,7 +2816,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/?action=suggestLinks&keyword=gogle")
+                    .uri("/a/suggestLinks?keyword=gogle")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2848,7 +2832,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/?action=suggestLinks&keyword=gogle")
+                    .uri("/a/suggestLinks?keyword=gogle")
                     .header(header::COOKIE, &alice_cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -2874,7 +2858,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/?action=suggestLinks&keyword=doc")
+                    .uri("/a/suggestLinks?keyword=doc")
                     .header(header::COOKIE, &alice_cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -2890,7 +2874,7 @@ mod tests {
         let bob_resp = app
             .oneshot(
                 Request::builder()
-                    .uri("/?action=suggestLinks&keyword=gogle")
+                    .uri("/a/suggestLinks?keyword=gogle")
                     .header(header::COOKIE, &bob_cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -2917,7 +2901,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/gogle%20c%2B%2B%20docs")
+                    .uri("/g?q=gogle%20c%2B%2B%20docs")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -2958,7 +2942,7 @@ mod tests {
         let resp_no_param = app
             .oneshot(
                 Request::builder()
-                    .uri("/gogle")
+                    .uri("/g?q=gogle")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -3035,7 +3019,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/?action=getConfig")
+                    .uri("/a/getConfig")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -3049,7 +3033,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveConfig")
+                    .uri("/a/saveConfig")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         r#"{"fallbackSearchUrl":"https://search.example.com/?q=%s"}"#,
@@ -3066,7 +3050,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/?action=getConfig")
+                    .uri("/a/getConfig")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -3096,7 +3080,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveConfig")
+                    .uri("/a/saveConfig")
                     .header(header::COOKIE, &cookie)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -3115,7 +3099,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveConfig")
+                    .uri("/a/saveConfig")
                     .header(header::COOKIE, &cookie)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -3140,7 +3124,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/?action=getConfig")
+                    .uri("/a/getConfig")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -3164,7 +3148,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveConfig")
+                    .uri("/a/saveConfig")
                     .header(header::COOKIE, &cookie)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"fallbackSearchUrl":""}"#))
@@ -3193,7 +3177,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveConfig")
+                    .uri("/a/saveConfig")
                     .header(header::COOKIE, &cookie)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -3210,7 +3194,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/unknown")
+                    .uri("/g?q=unknown")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -3241,7 +3225,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/rust%20axum%20guide")
+                    .uri("/g?q=rust%20axum%20guide")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -3259,7 +3243,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/c%2B%2B%20%26%20rust?a=1&b=2")
+                    .uri("/g?q=c%2B%2B%20%26%20rust%3Fa%3D1%26b%3D2")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -3277,7 +3261,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/docs")
+                    .uri("/g?q=docs")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -3295,7 +3279,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/google%20hello")
+                    .uri("/g?q=google%20hello")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -3314,7 +3298,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveConfig")
+                    .uri("/a/saveConfig")
                     .header(header::COOKIE, &cookie)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"fallbackSearchUrl":""}"#))
@@ -3327,7 +3311,7 @@ mod tests {
         let restored_miss = app
             .oneshot(
                 Request::builder()
-                    .uri("/unknown%20arg")
+                    .uri("/g?q=unknown%20arg")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -3375,7 +3359,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/something%20else")
+                    .uri("/g?q=something%20else")
                     .header(header::COOKIE, &alice_cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -3392,7 +3376,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/something%20else")
+                    .uri("/g?q=something%20else")
                     .header(header::COOKIE, &bob_cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -3408,7 +3392,7 @@ mod tests {
         let bob_cfg = app
             .oneshot(
                 Request::builder()
-                    .uri("/?action=getConfig")
+                    .uri("/a/getConfig")
                     .header(header::COOKIE, &bob_cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -3487,7 +3471,7 @@ mod tests {
         let resp = app
             .oneshot(
                 Request::builder()
-                    .uri("/?action=opensearch")
+                    .uri("/o")
                     .header("x-forwarded-proto", "https")
                     .header("x-forwarded-host", "go.example.com")
                     .body(Body::empty())
@@ -3510,10 +3494,10 @@ mod tests {
         assert!(xml.contains("<Query role=\"example\" searchTerms=\"docs\" />"));
         assert!(!xml.contains("method="));
         assert!(xml.contains(
-            "template=\"https://go.example.com/?action=search&amp;q={searchTerms}\""
+            "template=\"https://go.example.com/g?q={searchTerms}\""
         ));
         assert!(xml.contains(
-            "template=\"https://go.example.com/?action=opensearchSuggest&amp;q={searchTerms}\""
+            "template=\"https://go.example.com/s?q={searchTerms}\""
         ));
 
         state.public_url = Some("https://override.example.com".to_string());
@@ -3521,7 +3505,7 @@ mod tests {
         let resp2 = app2
             .oneshot(
                 Request::builder()
-                    .uri("/?action=opensearch")
+                    .uri("/o")
                     .header("x-forwarded-proto", "http")
                     .header("x-forwarded-host", "ignored.example.com")
                     .body(Body::empty())
@@ -3532,7 +3516,7 @@ mod tests {
         assert_eq!(resp2.status(), StatusCode::OK);
         let xml2 = body_text(resp2).await;
         assert!(xml2.contains(
-            "template=\"https://override.example.com/?action=search&amp;q={searchTerms}\""
+            "template=\"https://override.example.com/g?q={searchTerms}\""
         ));
     }
 
@@ -3547,7 +3531,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/?action=opensearchSuggest&q=doc")
+                    .uri("/s?q=doc")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -3571,7 +3555,7 @@ mod tests {
         let authed = app
             .oneshot(
                 Request::builder()
-                    .uri("/?action=opensearchSuggest&q=doc")
+                    .uri("/s?q=doc")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -3619,7 +3603,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveConfig")
+                    .uri("/a/saveConfig")
                     .header(header::COOKIE, &cookie)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -3640,7 +3624,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/?action=opensearchSuggest&q=doc")
+                    .uri("/s?q=doc")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -3660,7 +3644,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/?action=opensearchSuggest&q=docs%20tutorial")
+                    .uri("/s?q=docs%20tutorial")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -3680,7 +3664,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveConfig")
+                    .uri("/a/saveConfig")
                     .header(header::COOKIE, &cookie)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -3699,7 +3683,7 @@ mod tests {
         let degraded = app
             .oneshot(
                 Request::builder()
-                    .uri("/?action=opensearchSuggest&q=doc")
+                    .uri("/s?q=doc")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -3726,7 +3710,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveConfig")
+                    .uri("/a/saveConfig")
                     .header(header::COOKIE, &cookie)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -3744,7 +3728,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveConfig")
+                    .uri("/a/saveConfig")
                     .header(header::COOKIE, &cookie)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -3767,7 +3751,7 @@ mod tests {
         let get_resp = app
             .oneshot(
                 Request::builder()
-                    .uri("/?action=getConfig")
+                    .uri("/a/getConfig")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -3790,7 +3774,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/docs%20how%20to")
+                    .uri("/g?q=docs%20how%20to")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -3812,7 +3796,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveConfig")
+                    .uri("/a/saveConfig")
                     .header(header::COOKIE, &cookie)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -3829,7 +3813,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/docs%20how%20to")
+                    .uri("/g?q=docs%20how%20to")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -3850,7 +3834,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/docs")
+                    .uri("/g?q=docs")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -3871,7 +3855,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/docs%20")
+                    .uri("/g?q=docs%20")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -3891,7 +3875,7 @@ mod tests {
         let param_link = app
             .oneshot(
                 Request::builder()
-                    .uri("/google%20rust")
+                    .uri("/g?q=google%20rust")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -3912,7 +3896,7 @@ mod tests {
     async fn root_html_injects_access_secret_only_when_authenticated() {
         let (mut state, _dir) = test_state(false).await;
         state.ui_html = Arc::new(
-            r#"<!DOCTYPE html><html><head><link rel="search" type="application/opensearchdescription+xml" title="Golinks" href="/?action=opensearch"></head><body>UI</body></html>"#
+            r#"<!DOCTYPE html><html><head><link rel="search" type="application/opensearchdescription+xml" title="Golinks" href="/o"></head><body>UI</body></html>"#
                 .to_string(),
         );
         let app = build_router(state.clone());
@@ -3932,7 +3916,7 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::OK);
         let unauth_html = body_text(unauth).await;
-        assert!(unauth_html.contains(r#"href="https://go.example.com/?action=opensearch""#));
+        assert!(unauth_html.contains(r#"href="https://go.example.com/o""#));
         assert!(!unauth_html.contains("&amp;s="));
 
         // Authenticated GET / generates and injects full-origin URL + access_secret consistently.
@@ -3960,7 +3944,7 @@ mod tests {
             .unwrap();
         assert_eq!(secret.len(), 64);
         assert!(html1.contains(&format!(
-            r#"href="https://go.example.com/?action=opensearch&amp;s={secret}""#
+            r#"href="https://go.example.com/o?s={secret}""#
         )));
 
         let authed2 = app
@@ -3978,7 +3962,7 @@ mod tests {
         assert_eq!(authed2.status(), StatusCode::OK);
         let html2 = body_text(authed2).await;
         assert!(html2.contains(&format!(
-            r#"href="https://go.example.com/?action=opensearch&amp;s={secret}""#
+            r#"href="https://go.example.com/o?s={secret}""#
         )));
     }
 
@@ -3999,7 +3983,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri(format!("/?action=opensearch&s={secret}"))
+                    .uri(format!("/o?s={secret}"))
                     .header("x-forwarded-proto", "https")
                     .header("x-forwarded-host", "go.example.com")
                     .body(Body::empty())
@@ -4010,7 +3994,7 @@ mod tests {
         assert_eq!(by_param.status(), StatusCode::OK);
         let xml_param = body_text(by_param).await;
         assert!(xml_param.contains(&format!(
-            "template=\"https://go.example.com/?action=opensearchSuggest&amp;q={{searchTerms}}&amp;s={secret}\""
+            "template=\"https://go.example.com/s?q={{searchTerms}}&amp;s={secret}\""
         )));
 
         // Hostile / invalid ?s= is rejected and omitted from XML.
@@ -4018,7 +4002,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/?action=opensearch&s=evil%22%3E%3Cscript%3E")
+                    .uri("/o?s=evil%22%3E%3Cscript%3E")
                     .header("x-forwarded-proto", "https")
                     .header("x-forwarded-host", "go.example.com")
                     .body(Body::empty())
@@ -4036,7 +4020,7 @@ mod tests {
         let by_cookie = app
             .oneshot(
                 Request::builder()
-                    .uri("/?action=opensearch")
+                    .uri("/o")
                     .header(header::COOKIE, &cookie)
                     .header("x-forwarded-proto", "https")
                     .header("x-forwarded-host", "go.example.com")
@@ -4049,7 +4033,7 @@ mod tests {
         assert!(by_cookie.headers().get(header::SET_COOKIE).is_some());
         let xml_cookie = body_text(by_cookie).await;
         assert!(xml_cookie.contains(&format!(
-            "template=\"https://go.example.com/?action=opensearchSuggest&amp;q={{searchTerms}}&amp;s={secret}\""
+            "template=\"https://go.example.com/s?q={{searchTerms}}&amp;s={secret}\""
         )));
     }
 
@@ -4071,7 +4055,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri(format!("/?action=opensearchSuggest&q=doc&s={secret}"))
+                    .uri(format!("/s?q=doc&s={secret}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -4087,7 +4071,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/?action=opensearchSuggest&q=doc&s=wrong")
+                    .uri("/s?q=doc&s=wrong")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -4105,7 +4089,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri(format!("/?action=getLinks&s={secret}"))
+                    .uri(format!("/a/getLinks?s={secret}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -4117,7 +4101,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri(format!("/?action=getConfig&s={secret}"))
+                    .uri(format!("/a/getConfig?s={secret}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -4128,7 +4112,7 @@ mod tests {
         let redir_resp = app
             .oneshot(
                 Request::builder()
-                    .uri(format!("/docs?s={secret}"))
+                    .uri(format!("/g?q=docs&s={secret}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -4186,7 +4170,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri(format!("/?action=opensearchSuggest&q=al&s={alice_s}"))
+                    .uri(format!("/s?q=al&s={alice_s}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -4200,7 +4184,7 @@ mod tests {
         let bob_resp = app
             .oneshot(
                 Request::builder()
-                    .uri(format!("/?action=opensearchSuggest&q=al&s={bob_s}"))
+                    .uri(format!("/s?q=al&s={bob_s}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -4223,7 +4207,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/?action=search&q=docs")
+                    .uri("/g?q=docs")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -4235,7 +4219,7 @@ mod tests {
                 .headers()
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok()),
-            Some("/?next=%2F%3Faction%3Dsearch%26q%3Ddocs")
+            Some("/?next=%2Fg%3Fq%3Ddocs")
         );
 
         // Unauthenticated OIDC redirects directly to OIDC provider.
@@ -4244,7 +4228,7 @@ mod tests {
         let oidc_unauth = oidc_app
             .oneshot(
                 Request::builder()
-                    .uri("/?action=search&q=docs")
+                    .uri("/g?q=docs")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -4265,7 +4249,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/?action=search&q=%20%20")
+                    .uri("/g?q=%20%20")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -4287,7 +4271,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/?action=search&q=docs")
+                    .uri("/g?q=docs")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -4308,7 +4292,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/?action=search&q=google+rust+%26+axum%3Fv%3D1%25")
+                    .uri("/g?q=google+rust+%26+axum%3Fv%3D1%25")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -4329,7 +4313,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/?action=search&q=docs+how+to")
+                    .uri("/g?q=docs+how+to")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -4350,7 +4334,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/?action=search&q=unknown+arg+two")
+                    .uri("/g?q=unknown+arg+two")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -4380,7 +4364,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/?action=saveConfig")
+                    .uri("/a/saveConfig")
                     .header(header::COOKIE, &cookie)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -4397,7 +4381,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/?action=search&q=docs+how+to")
+                    .uri("/g?q=docs+how+to")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -4418,7 +4402,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/?action=search&q=docs+")
+                    .uri("/g?q=docs+")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -4438,7 +4422,7 @@ mod tests {
         let miss_fb = app
             .oneshot(
                 Request::builder()
-                    .uri("/?action=search&q=unknown+arg")
+                    .uri("/g?q=unknown+arg")
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())
                     .unwrap(),
@@ -4453,5 +4437,169 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("https://search.example.com/?q=unknown+arg")
         );
+    }
+
+    #[tokio::test]
+    async fn fallback_returns_404_when_authed_401_single_user_and_oidc_redirect() {
+        // Single-user mode
+        let (state, _dir) = test_state(false).await;
+        let app = build_router(state);
+        let cookie = make_jwt_cookie("golinks", "someSuperSecretValue");
+
+        for (method, uri) in [
+            ("GET", "/docs"),
+            ("GET", "/a/unknown"),
+            ("POST", "/unknown"),
+        ] {
+            let unauth = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                unauth.status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 for unauthed {method} {uri}"
+            );
+            assert_security_headers(unauth.headers());
+        }
+
+        for uri in ["/docs", "/a/unknown"] {
+            let authed = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                authed.status(),
+                StatusCode::NOT_FOUND,
+                "expected 404 for authed GET {uri}"
+            );
+            assert_security_headers(authed.headers());
+            assert!(
+                authed.headers().get(header::SET_COOKIE).is_some(),
+                "expected refreshed Set-Cookie on authed 404 for {uri}"
+            );
+        }
+
+        // OIDC mode
+        let (oidc_state, server, _oidc_dir) = oidc_test_state().await;
+        let oidc_app = build_router(oidc_state.clone());
+
+        let unauth_oidc = oidc_app
+            .clone()
+            .oneshot(Request::builder().uri("/docs").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(unauth_oidc.status(), StatusCode::FOUND);
+        assert_security_headers(unauth_oidc.headers());
+        let loc = unauth_oidc
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(loc.starts_with(&format!("{}/authorize", server.issuer_url)));
+        assert!(
+            unauth_oidc
+                .headers()
+                .get(header::SET_COOKIE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .contains("golinks_oidc_state=")
+        );
+
+        // Once authenticated in OIDC mode, /docs returns 404 with refreshed cookie.
+        let user = oidc_state
+            .db
+            .get_or_create_user("alice", &auth::generate_random_user_secret())
+            .await
+            .unwrap();
+        let jwt = auth::sign_session_jwt(
+            &user.user_name,
+            &user.user_secret,
+            auth::current_unix_secs(),
+            TEST_SESSION_TTL_SECS,
+        );
+        let authed_oidc = oidc_app
+            .oneshot(
+                Request::builder()
+                    .uri("/docs")
+                    .header(header::COOKIE, format!("golinks_auth={jwt}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed_oidc.status(), StatusCode::NOT_FOUND);
+        assert_security_headers(authed_oidc.headers());
+        assert!(authed_oidc.headers().get(header::SET_COOKIE).is_some());
+    }
+
+    #[tokio::test]
+    async fn legacy_action_query_and_wrong_methods_are_rejected() {
+        let (state, _dir) = test_state(false).await;
+        let app = build_router(state);
+        let cookie = make_jwt_cookie("golinks", "someSuperSecretValue");
+
+        // Legacy GET /?action=getLinks serves UI HTML, not JSON API.
+        let legacy_get = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/?action=getLinks")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(legacy_get.status(), StatusCode::OK);
+        assert_security_headers(legacy_get.headers());
+        let ct = legacy_get
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.starts_with("text/html"), "expected text/html, got {ct}");
+
+        // Wrong HTTP methods on known routes -> 405 Method Not Allowed.
+        for (method, uri) in [
+            ("POST", "/"),
+            ("GET", "/a/login"),
+            ("POST", "/a/getLinks"),
+            ("POST", "/g"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "expected 405 for {method} {uri}"
+            );
+            assert_security_headers(resp.headers());
+        }
     }
 }

@@ -6,8 +6,8 @@ A lightweight, self-hosted "go links" HTTP redirect service written in Rust with
 
 - **Cookie-based authentication with sliding-window JWTs:** Secrets are never placed in URLs, keeping them out of browser history, `Referer` headers, and reverse-proxy access logs. Both single-user and OIDC modes store an HS256 JWT signed with the user's `user_secret` in an `HttpOnly; SameSite=Lax` cookie (`golinks_auth`) whose expiry slides forward on every valid request (`GOLINKS_SESSION_TTL_DAYS`, default `30` days).
 - **Multi-user OIDC authentication (optional):** Enable `GOLINKS_OIDC_ENABLED=true` to authenticate users against any standard OpenID Connect provider (such as Authentik). Unauthenticated requests redirect straight to the OIDC provider, auto-provision users on first login with a random per-user secret, and strictly isolate each user's links.
-- **React management UI on `/`:** Sign in, browse/filter links by text or tags, organize links with per-user tags (multi-select OR filtering on the main page and chip-based tag entry when creating/editing), create new links, edit/rename keywords, and delete links—all served from `/` using `HashRouter` and `?action=...` API endpoints so link keywords never collide with UI or API routes.
-- **Quick create, "Did you mean?", Fallback Search URL, and OpenSearch suggestions:** By default, visiting an unknown keyword while authenticated redirects to `/#/edit/<keyword>` with the keyword pre-filled and shows a **"Did you mean?"** section with up to 3 similar existing keywords. Alternatively, configure a per-user **Fallback Search URL** (with `%s`) in **Settings** (gear icon on the main page) to redirect unmatched queries (and static `%s`-less go-links given extra parameters) straight to your preferred search engine. `golinks` also advertises OpenSearch auto-discovery (`/?action=opensearch`) and serves address-bar suggestions (`/?action=opensearchSuggest`) combining your go-link keywords with an optional **Fallback Suggestions URL**.
+- **React management UI on `/`:** Sign in, browse/filter links by text or tags, organize links with per-user tags (multi-select OR filtering on the main page and chip-based tag entry when creating/editing), create new links, edit/rename keywords, and delete links—all served from `/` using `HashRouter` and compact `/a/*` API endpoints.
+- **Quick create, "Did you mean?", Fallback Search URL, and OpenSearch suggestions:** By default, visiting an unknown keyword via `/g?q=<keyword>` while authenticated redirects to `/#/edit/<keyword>` with the keyword pre-filled and shows a **"Did you mean?"** section with up to 3 similar existing keywords. Alternatively, configure a per-user **Fallback Search URL** (with `%s`) in **Settings** (gear icon on the main page) to redirect unmatched queries (and static `%s`-less go-links given extra parameters) straight to your preferred search engine. `golinks` also advertises OpenSearch auto-discovery (`/o`) and serves address-bar suggestions (`/s`) combining your go-link keywords with an optional **Fallback Suggestions URL**.
 - **SQLite & PostgreSQL storage:** Stores users and links in SQLite (zero-config default with WAL mode) or PostgreSQL (dedicated `golinks` schema), with embedded schema initialization and automatic migrations on startup.
 - **Flexible `%s` substitution:** Uses space as the separator between the link keyword and parameter (allowing `/` inside keywords such as `docs/api`), with `application/x-www-form-urlencoded` encoding for the parameter.
 - **Security headers on all responses:** `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, and `X-Content-Type-Options: nosniff`.
@@ -43,13 +43,13 @@ A lightweight, self-hosted "go links" HTTP redirect service written in Rust with
 | `GOLINKS_DB_USERNAME` | *(required for `postgresql`)* | PostgreSQL username. |
 | `GOLINKS_DB_PASSWORD` | *(required for `postgresql`; may be empty)* | PostgreSQL password. |
 | `GOLINKS_ADDR` | `0.0.0.0:8080` | Address and port to bind the HTTP server. |
-| `GOLINKS_PUBLIC_URL` | *(inferred from reverse-proxy / `Host` headers)* | Optional public origin URL (e.g., `https://go.example.com`) embedded in the OpenSearch description XML (`/?action=opensearch`). |
+| `GOLINKS_PUBLIC_URL` | *(inferred from reverse-proxy / `Host` headers)* | Optional public origin URL (e.g., `https://go.example.com`) embedded in the OpenSearch description XML (`/o`). |
 | `GOLINKS_SECURE_COOKIE` | `true` | Adds the `Secure` attribute to cookies. Set to `false` for local `http://localhost` testing. |
 | `GOLINKS_UI_FILE` | `public/index.html` or `frontend/dist/index.html` | Optional explicit path to the built single-file UI `index.html`. |
 
 ## OIDC & Authentik Setup
 
-When `GOLINKS_OIDC_ENABLED=true`, unauthenticated requests to `/` or `/<keyword>` redirect directly to your OIDC provider. After login, the provider redirects back to `/` (`GOLINKS_OIDC_REDIRECT_URI`), where `golinks` verifies the ID token (with PKCE and nonce validation), extracts the username from `GOLINKS_OIDC_USERNAME_CLAIM` (checking the ID token first and falling back to the `userinfo` endpoint), provisions the user with a random 64-character hex `user_secret` if new, and sets the sliding-window HS256 JWT cookie (`golinks_auth`).
+When `GOLINKS_OIDC_ENABLED=true`, unauthenticated requests to `/`, `/g?q=...`, or unmatched paths redirect directly to your OIDC provider. After login, the provider redirects back to `/` (`GOLINKS_OIDC_REDIRECT_URI`), where `golinks` verifies the ID token (with PKCE and nonce validation), extracts the username from `GOLINKS_OIDC_USERNAME_CLAIM` (checking the ID token first and falling back to the `userinfo` endpoint), provisions the user with a random 64-character hex `user_secret` if new, and sets the sliding-window HS256 JWT cookie (`golinks_auth`).
 
 > **Tip (forcing session revocation/rotation):** To revoke all active sessions for a specific OIDC user, clear their `user_secret` in the database (`UPDATE users SET user_secret = '' WHERE user_name = 'alice';`). Existing cookies immediately become invalid, and `golinks` automatically generates a fresh random secret on their next OIDC login.
 
@@ -107,7 +107,7 @@ Any standards-compliant OIDC provider (Keycloak, Authelia, Pocket ID, Okta, Goog
 2. Add a new site search:
    - **Name:** `Golinks`
    - **Shortcut:** `go`
-   - **URL:** `https://go.example.com/%s` *(or `https://go.example.com/?action=search&q=%s`, which OpenSearch auto-discovery uses)*
+   - **URL:** `https://go.example.com/g?q=%s` *(same URL used by OpenSearch auto-discovery)*
 3. Type in the address bar:
    - `go docs` → `https://docs.example.com`
    - `go google use curl/wget` → `https://www.google.com/search?q=use+curl%2Fwget`
@@ -208,7 +208,7 @@ GOLINKS_SECURE_COOKIE=false \
 cargo run
 ```
 
-For frontend hot-reloading during development, run the Rust server on `:8080` and start Vite on `:3000` (`npm --prefix frontend run dev`), which proxies `/?action=...` API requests to `:8080`.
+For frontend hot-reloading during development, run the Rust server on `:8080` and start Vite on `:3000` (`npm --prefix frontend run dev`), which proxies `/a`, `/g`, `/o`, `/s`, and favicon requests to `:8080`.
 
 Run backend tests:
 
