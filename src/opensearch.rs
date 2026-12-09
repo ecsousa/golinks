@@ -93,15 +93,15 @@ pub fn render_opensearch_xml(origin: &str, access_secret: Option<&str>) -> Strin
 <InputEncoding>UTF-8</InputEncoding>
 <Image width="512" height="512" type="image/png">{escaped_origin}/favicon.png</Image>
 <Query role="example" searchTerms="docs" />
-<Url type="text/html" template="{escaped_origin}/?action=search&amp;q={{searchTerms}}"/>
-<Url type="application/x-suggestions+json" template="{escaped_origin}/?action=opensearchSuggest&amp;q={{searchTerms}}{secret_suffix}"/>
+<Url type="text/html" template="{escaped_origin}/g?q={{searchTerms}}"/>
+<Url type="application/x-suggestions+json" template="{escaped_origin}/s?q={{searchTerms}}{secret_suffix}"/>
 </OpenSearchDescription>
 "#
     )
 }
 
 /// Rewrites the OpenSearch discovery `<link>` href in the served HTML to use the full public
-/// origin (`{origin}/?action=opensearch`), optionally appending `&amp;s=<secret>` when authenticated.
+/// origin (`{origin}/o`), optionally appending `?s=<secret>` when authenticated.
 pub fn inject_opensearch_discovery_url(
     html: &str,
     origin: &str,
@@ -109,12 +109,12 @@ pub fn inject_opensearch_discovery_url(
 ) -> String {
     let escaped_origin = xml_escape(origin.trim_end_matches('/'));
     let secret_suffix = match access_secret.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(secret) => format!("&amp;s={}", xml_escape(secret)),
+        Some(secret) => format!("?s={}", xml_escape(secret)),
         None => String::new(),
     };
     html.replace(
-        "href=\"/?action=opensearch\"",
-        &format!("href=\"{escaped_origin}/?action=opensearch{secret_suffix}\""),
+        "href=\"/o\"",
+        &format!("href=\"{escaped_origin}/o{secret_suffix}\""),
     )
 }
 
@@ -243,10 +243,10 @@ mod tests {
         ));
         assert!(xml.contains("<Query role=\"example\" searchTerms=\"docs\" />"));
         assert!(xml.contains(
-            "<Url type=\"text/html\" template=\"https://go.example.com/?action=search&amp;q={searchTerms}\"/>"
+            "<Url type=\"text/html\" template=\"https://go.example.com/g?q={searchTerms}\"/>"
         ));
         assert!(xml.contains(
-            "<Url type=\"application/x-suggestions+json\" template=\"https://go.example.com/?action=opensearchSuggest&amp;q={searchTerms}\"/>"
+            "<Url type=\"application/x-suggestions+json\" template=\"https://go.example.com/s?q={searchTerms}\"/>"
         ));
         assert!(!xml.contains("method="));
         assert!(!xml.contains("&amp;s="));
@@ -254,7 +254,7 @@ mod tests {
         let xml_with_secret =
             render_opensearch_xml("https://go.example.com", Some("deadbeef1234"));
         assert!(xml_with_secret.contains(
-            "<Url type=\"application/x-suggestions+json\" template=\"https://go.example.com/?action=opensearchSuggest&amp;q={searchTerms}&amp;s=deadbeef1234\"/>"
+            "<Url type=\"application/x-suggestions+json\" template=\"https://go.example.com/s?q={searchTerms}&amp;s=deadbeef1234\"/>"
         ));
 
         let escaped = render_opensearch_xml("https://go.example.com", Some("a&b\"<c>"));
@@ -263,18 +263,18 @@ mod tests {
 
     #[test]
     fn inject_opensearch_discovery_url_rewrites_with_full_origin_and_optional_secret() {
-        let html = r#"<html><head><link rel="search" type="application/opensearchdescription+xml" title="Golinks" href="/?action=opensearch"></head><body></body></html>"#;
+        let html = r#"<html><head><link rel="search" type="application/opensearchdescription+xml" title="Golinks" href="/o"></head><body></body></html>"#;
 
         let unauthed = inject_opensearch_discovery_url(html, "https://go.example.com/", None);
-        assert!(unauthed.contains(r#"href="https://go.example.com/?action=opensearch""#));
+        assert!(unauthed.contains(r#"href="https://go.example.com/o""#));
+        assert!(!unauthed.contains("?s="));
         assert!(!unauthed.contains("&amp;s="));
 
         let authed =
             inject_opensearch_discovery_url(html, "https://go.example.com/", Some("abc123def456"));
-        assert!(authed.contains(
-            r#"href="https://go.example.com/?action=opensearch&amp;s=abc123def456""#
-        ));
-        assert!(!authed.contains(r#"href="/?action=opensearch""#));
+        assert!(authed.contains(r#"href="https://go.example.com/o?s=abc123def456""#));
+        assert!(!authed.contains("&amp;s="));
+        assert!(!authed.contains(r#"href="/o""#));
     }
 
     #[test]
