@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 const DEFAULT_USERNAME: &str = "golinks";
 pub const MAX_USERNAME_CHARS: usize = 255;
 pub const DEFAULT_SESSION_TTL_DAYS: u64 = 30;

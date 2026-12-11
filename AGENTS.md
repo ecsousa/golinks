@@ -8,7 +8,8 @@ Instructions and conventions for AI agents working in this repository.
 
 ## Repository Layout
 
-- `Cargo.toml` / `Cargo.lock` — Rust binary crate (`edition = "2024"`, `sqlx` with `sqlite`, `postgres`, and `tls-rustls-ring-webpki`; `openidconnect` + `reqwest` with `rustls-tls` and no OpenSSL).
+- `LICENSE` — Verbatim GNU Affero General Public License v3.0 text (`AGPL-3.0-or-later`).
+- `Cargo.toml` / `Cargo.lock` — Rust binary crate (`edition = "2024"`, `license = "AGPL-3.0-or-later"`, `sqlx` with `sqlite`, `postgres`, and `tls-rustls-ring-webpki`; `openidconnect` + `reqwest` with `rustls-tls` and no OpenSSL).
 - `build.rs` — Build script scanning `db/sqlite/` and `db/postgres/` (`full_schema.sql` + `migration_vXXXXXXX.sql` with matching versions across engines) and generating `$OUT_DIR/embedded_db.rs`.
 - `db/sqlite/` & `db/postgres/` — Full database schemas (`schema_migration`, `users`, `links`, `tags`, `link_tags`, `link_grams`, `user_config`; `users.user_name VARCHAR(255)`, `users.access_secret VARCHAR(64)`) and incremental migrations (`migration_v0000002.sql`–`migration_v0000007.sql`) embedded at compile time; PostgreSQL tables live in the `golinks` schema.
 - `src/main.rs` — Axum router with `/` UI + OIDC callback, `/g` search/redirect, `/o` OpenSearch XML, `/s` OpenSearch suggestions, `/a/*` JSON APIs (`getLinks`, `suggestLinks`, `getConfig`, `login`, `saveLink`, `deleteLink`, `saveConfig`), auth-aware fallback (`404` authenticated, OIDC redirect or `401` unauthenticated), sliding-window JWT authentication, redirect/URL-encoding logic (plus per-user fallback search URL on misses or `%s`-less links with extra parameters, or short-lived `golinks_pending_query` cookie when unset), embedded `/favicon.ico` and `/favicon.png` handlers, security-header middleware, and integration tests.
@@ -55,6 +56,10 @@ Do **not** break these invariants without explicit user approval:
    - All link, tag, bigram, and config queries and mutations (`list_links`, `get_link_target`, `find_similar_link_candidates`, `save_link`, `delete_link`, `get_user_config`, `save_user_config`) must remain scoped by `user_id` to preserve multi-user data isolation; unused tags are automatically pruned for `user_id` and `link_grams` are synced inside `save_link` transactions (`ON DELETE CASCADE` cleans up grams and user config on delete).
 4. **Privacy (Public Repo):**
    - Never commit personal domains, personal self-hosted service names, or real secrets in code, tests, docs, or commit messages. Always use generic placeholders (`example.com`, `docs`, `notes`, `google`, `someSuperSecretValue`, etc.).
+5. **Licensing (`AGPL-3.0-or-later`):**
+   - The project is licensed under the GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`). Keep the verbatim license text in root `LICENSE`, `license = "AGPL-3.0-or-later"` in `Cargo.toml`, `"license": "AGPL-3.0-or-later"` in `frontend/package.json`, and `LABEL org.opencontainers.image.licenses="AGPL-3.0-or-later"` + `COPY LICENSE /app/LICENSE` in `Dockerfile` and `Dockerfile.release`.
+   - Every new source file (`build.rs`, `src/**/*.rs`, `frontend/src/**/*.{js,jsx,css}`) **must** start with an SPDX license header: `// SPDX-License-Identifier: AGPL-3.0-or-later` for `.rs`/`.js`/`.jsx` files and `/* SPDX-License-Identifier: AGPL-3.0-or-later */` for `.css` files.
+   - Only introduce third-party dependencies with licenses compatible with `AGPL-3.0-or-later`.
 
 ## Build, Test & Local Development
 

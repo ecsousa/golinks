@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 use std::time::Instant;
 
 use sqlx::{Connection as _, PgConnection, PgPool, SqlitePool};

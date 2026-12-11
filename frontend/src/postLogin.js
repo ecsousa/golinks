@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
 export function getSafeNextPath(search) {
   const params = new URLSearchParams(search);
   const next = params.get('next');

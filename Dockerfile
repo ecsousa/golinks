@@ -14,8 +14,10 @@ COPY src ./src
 RUN cargo build --release
 
 FROM debian:trixie-slim
+LABEL org.opencontainers.image.licenses="AGPL-3.0-or-later"
 RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
+COPY LICENSE /app/LICENSE
 COPY --from=backend-builder /app/target/release/golinks /app/golinks
 COPY --from=frontend-builder /app/frontend/dist/index.html /app/public/index.html
 

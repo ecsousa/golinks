@@ -1,8 +1,10 @@
 FROM debian:trixie-slim
+LABEL org.opencontainers.image.licenses="AGPL-3.0-or-later"
 RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 
 ARG TARGETARCH
+COPY LICENSE /app/LICENSE
 COPY public /app/public
 COPY bin/golinks-${TARGETARCH} /app/golinks
 RUN chmod +x /app/golinks
