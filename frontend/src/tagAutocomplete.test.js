@@ -6,6 +6,7 @@ import {
   commitTagText,
   filterTagSuggestions,
   moveHighlightIndex,
+  resolveTagKeyAction,
 } from './tagAutocomplete.js';
 
 describe('filterTagSuggestions', () => {
@@ -66,5 +67,88 @@ describe('commitTagText', () => {
   it('returns currentTags reference unchanged when rawText has no words', () => {
     const current = ['work'];
     assert.equal(commitTagText('   ', current), current);
+  });
+});
+
+describe('resolveTagKeyAction', () => {
+  it('ignores keystrokes during IME composition', () => {
+    assert.equal(
+      resolveTagKeyAction({
+        key: 'Enter',
+        isComposing: true,
+        showSuggestions: true,
+      }),
+      null
+    );
+    assert.equal(
+      resolveTagKeyAction({
+        key: 'ArrowDown',
+        keyCode: 229,
+        showSuggestions: true,
+      }),
+      null
+    );
+  });
+
+  it('does not hijack Shift+Tab to accept or commit a tag', () => {
+    assert.equal(
+      resolveTagKeyAction({
+        key: 'Tab',
+        shiftKey: true,
+        showSuggestions: true,
+        hasInput: true,
+      }),
+      null
+    );
+    assert.equal(
+      resolveTagKeyAction({
+        key: 'Tab',
+        shiftKey: true,
+        showSuggestions: false,
+        hasInput: true,
+      }),
+      null
+    );
+  });
+
+  it('maps navigation, acceptance, dismissal, commit, and backspace actions', () => {
+    assert.equal(
+      resolveTagKeyAction({ key: 'ArrowDown', showSuggestions: true }),
+      'next'
+    );
+    assert.equal(
+      resolveTagKeyAction({ key: 'ArrowUp', showSuggestions: true }),
+      'prev'
+    );
+    assert.equal(
+      resolveTagKeyAction({ key: 'Enter', showSuggestions: true }),
+      'accept'
+    );
+    assert.equal(
+      resolveTagKeyAction({ key: 'Tab', shiftKey: false, showSuggestions: true }),
+      'accept'
+    );
+    assert.equal(
+      resolveTagKeyAction({ key: 'Escape', showSuggestions: true }),
+      'dismiss'
+    );
+    assert.equal(
+      resolveTagKeyAction({
+        key: 'Tab',
+        shiftKey: false,
+        showSuggestions: false,
+        hasInput: true,
+      }),
+      'commit'
+    );
+    assert.equal(
+      resolveTagKeyAction({
+        key: 'Backspace',
+        showSuggestions: false,
+        hasInput: false,
+        hasTags: true,
+      }),
+      'remove-last'
+    );
   });
 });

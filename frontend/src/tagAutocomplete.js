@@ -59,3 +59,26 @@ export function moveHighlightIndex(currentIndex, delta, count) {
   const start = currentIndex >= 0 && currentIndex < count ? currentIndex : 0;
   return (((start + delta) % count) + count) % count;
 }
+
+export function resolveTagKeyAction({
+  key,
+  shiftKey = false,
+  isComposing = false,
+  keyCode = 0,
+  showSuggestions = false,
+  hasInput = false,
+  hasTags = false,
+}) {
+  if (isComposing || keyCode === 229) return null;
+
+  if (showSuggestions) {
+    if (key === 'ArrowDown') return 'next';
+    if (key === 'ArrowUp') return 'prev';
+    if (key === 'Enter' || (key === 'Tab' && !shiftKey)) return 'accept';
+    if (key === 'Escape') return 'dismiss';
+  }
+
+  if (key === 'Tab' && !shiftKey && hasInput) return 'commit';
+  if (key === 'Backspace' && !hasInput && hasTags) return 'remove-last';
+  return null;
+}

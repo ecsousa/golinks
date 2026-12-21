@@ -8,6 +8,7 @@ import {
   commitTagText,
   filterTagSuggestions,
   moveHighlightIndex,
+  resolveTagKeyAction,
 } from '../tagAutocomplete.js';
 
 const PENDING_QUERY_COOKIE = 'golinks_pending_query';
@@ -239,38 +240,37 @@ export default function EditLink({
   }
 
   function handleTagKeyDown(e) {
-    if (showTagSuggestions) {
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        setActiveSuggestionIndex((idx) =>
-          moveHighlightIndex(idx, 1, tagSuggestions.length)
-        );
-        return;
-      }
-      if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        setActiveSuggestionIndex((idx) =>
-          moveHighlightIndex(idx, -1, tagSuggestions.length)
-        );
-        return;
-      }
-      if (e.key === 'Enter' || e.key === 'Tab') {
-        e.preventDefault();
-        selectTagSuggestion(tagSuggestions[safeActiveIndex]);
-        return;
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setDropdownDismissed(true);
-        return;
-      }
-    }
+    const action = resolveTagKeyAction({
+      key: e.key,
+      shiftKey: e.shiftKey,
+      isComposing: Boolean(e.nativeEvent?.isComposing),
+      keyCode: e.keyCode,
+      showSuggestions: showTagSuggestions,
+      hasInput: Boolean(tagInput.trim()),
+      hasTags: tags.length > 0,
+    });
 
-    if (e.key === 'Tab' && tagInput.trim()) {
+    if (action === 'next') {
+      e.preventDefault();
+      setActiveSuggestionIndex((idx) =>
+        moveHighlightIndex(idx, 1, tagSuggestions.length)
+      );
+    } else if (action === 'prev') {
+      e.preventDefault();
+      setActiveSuggestionIndex((idx) =>
+        moveHighlightIndex(idx, -1, tagSuggestions.length)
+      );
+    } else if (action === 'accept') {
+      e.preventDefault();
+      selectTagSuggestion(tagSuggestions[safeActiveIndex]);
+    } else if (action === 'dismiss') {
+      e.preventDefault();
+      setDropdownDismissed(true);
+    } else if (action === 'commit') {
       e.preventDefault();
       setTags((prev) => commitTagText(tagInput, prev));
       setTagInput('');
-    } else if (e.key === 'Backspace' && tagInput === '' && tags.length > 0) {
+    } else if (action === 'remove-last' && tagInput === '') {
       setTags((prev) => prev.slice(0, -1));
     }
   }
@@ -457,6 +457,7 @@ export default function EditLink({
                     id="tag-suggestions-listbox"
                     role="listbox"
                     className="tag-suggestions-dropdown"
+                    onMouseDown={(e) => e.preventDefault()}
                   >
                     {tagSuggestions.map((tag, index) => (
                       <li
