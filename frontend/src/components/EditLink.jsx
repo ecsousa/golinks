@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { deleteLink, saveLink, suggestLinks, UnauthorizedError } from '../api.js';
 import { buildOpenSearchUrl } from '../openUrl.js';
+import {
+  commitTagText,
+  filterTagSuggestions,
+  moveHighlightIndex,
+} from '../tagAutocomplete.js';
 
 const PENDING_QUERY_COOKIE = 'golinks_pending_query';
 
@@ -66,27 +71,17 @@ function safeDecodeQuery(raw) {
   }
 }
 
-function commitTagText(rawText, currentTags) {
-  const words = rawText
-    .split(/\s+/)
-    .map((w) => w.trim().toLowerCase())
-    .filter(Boolean);
-  if (words.length === 0) return currentTags;
-
-  const next = [...currentTags];
-  for (const word of words) {
-    if (!next.includes(word)) {
-      next.push(word);
-    }
-  }
-  return next;
-}
-
-export default function EditLink({ links, onDataUpdated, onUnauthorized }) {
+export default function EditLink({
+  links,
+  allTags = [],
+  onDataUpdated,
+  onUnauthorized,
+}) {
   const { keyword: rawParam } = useParams();
   const location = useLocation();
   const navigate = useNavigate();
   const tagInputRef = useRef(null);
+  const optionRefs = useRef([]);
 
   const routeKeyword = rawParam ? decodeURIComponent(rawParam) : '';
   const isExisting = Boolean(
@@ -100,6 +95,8 @@ export default function EditLink({ links, onDataUpdated, onUnauthorized }) {
     Array.isArray(existingEntry?.tags) ? [...existingEntry.tags] : []
   );
   const [tagInput, setTagInput] = useState('');
+  const [activeSuggestionIndex, setActiveSuggestionIndex] = useState(0);
+  const [dropdownDismissed, setDropdownDismissed] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [suggestions, setSuggestions] = useState([]);
@@ -114,13 +111,35 @@ export default function EditLink({ links, onDataUpdated, onUnauthorized }) {
   const fromMiss = Boolean(missContext);
   const pendingRestRaw = missContext?.rest || '';
 
+  const tagSuggestions = useMemo(
+    () => filterTagSuggestions(tagInput, allTags, tags),
+    [tagInput, allTags, tags]
+  );
+  const showTagSuggestions =
+    !busy && !dropdownDismissed && tagSuggestions.length > 0;
+  const safeActiveIndex =
+    activeSuggestionIndex >= 0 && activeSuggestionIndex < tagSuggestions.length
+      ? activeSuggestionIndex
+      : 0;
+
   useEffect(() => {
     setKeyInput(routeKeyword);
     setTargetInput(existingEntry?.target || '');
     setTags(Array.isArray(existingEntry?.tags) ? [...existingEntry.tags] : []);
     setTagInput('');
+    setActiveSuggestionIndex(0);
+    setDropdownDismissed(false);
     setError('');
   }, [routeKeyword, existingEntry]);
+
+  useEffect(() => {
+    setActiveSuggestionIndex(0);
+  }, [tagSuggestions]);
+
+  useEffect(() => {
+    if (!showTagSuggestions) return;
+    optionRefs.current[safeActiveIndex]?.scrollIntoView({ block: 'nearest' });
+  }, [showTagSuggestions, safeActiveIndex]);
 
   useEffect(() => {
     let nextCtx = missContext;
@@ -196,8 +215,17 @@ export default function EditLink({ links, onDataUpdated, onUnauthorized }) {
     window.location.assign(buildOpenSearchUrl(suggestedKey, paramValue));
   }
 
+  function selectTagSuggestion(tag) {
+    setTags((prev) => commitTagText(tag, prev));
+    setTagInput('');
+    setActiveSuggestionIndex(0);
+    setDropdownDismissed(false);
+    tagInputRef.current?.focus();
+  }
+
   function handleTagInputChange(e) {
     const val = e.target.value;
+    setDropdownDismissed(false);
     if (/\s/.test(val)) {
       const endsWithSpace = /\s$/.test(val);
       const parts = val.split(/\s+/);
@@ -211,6 +239,33 @@ export default function EditLink({ links, onDataUpdated, onUnauthorized }) {
   }
 
   function handleTagKeyDown(e) {
+    if (showTagSuggestions) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setActiveSuggestionIndex((idx) =>
+          moveHighlightIndex(idx, 1, tagSuggestions.length)
+        );
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setActiveSuggestionIndex((idx) =>
+          moveHighlightIndex(idx, -1, tagSuggestions.length)
+        );
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        selectTagSuggestion(tagSuggestions[safeActiveIndex]);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setDropdownDismissed(true);
+        return;
+      }
+    }
+
     if (e.key === 'Tab' && tagInput.trim()) {
       e.preventDefault();
       setTags((prev) => commitTagText(tagInput, prev));
@@ -221,6 +276,7 @@ export default function EditLink({ links, onDataUpdated, onUnauthorized }) {
   }
 
   function handleTagBlur() {
+    setDropdownDismissed(false);
     if (tagInput.trim()) {
       setTags((prev) => commitTagText(tagInput, prev));
       setTagInput('');
@@ -351,39 +407,80 @@ export default function EditLink({ links, onDataUpdated, onUnauthorized }) {
           <div className="field">
             <label htmlFor="link-tags">Tags</label>
             <div className="tag-input-row">
-              <div
-                className="tag-input-box"
-                onClick={() => tagInputRef.current?.focus()}
-              >
-                {tags.map((tag) => (
-                  <span key={tag} className="tag-chip">
-                    {tag}
-                    <button
-                      type="button"
-                      className="tag-chip-remove"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleRemoveTag(tag);
-                      }}
-                      disabled={busy}
-                      aria-label={`Remove tag ${tag}`}
-                    >
-                      &times;
-                    </button>
-                  </span>
-                ))}
-                <input
-                  id="link-tags"
-                  ref={tagInputRef}
-                  type="text"
-                  className="tag-input-field"
-                  placeholder={tags.length === 0 ? 'e.g. work docs' : ''}
-                  value={tagInput}
-                  onChange={handleTagInputChange}
-                  onKeyDown={handleTagKeyDown}
-                  onBlur={handleTagBlur}
-                  disabled={busy}
-                />
+              <div className="tag-input-container">
+                <div
+                  className="tag-input-box"
+                  onClick={() => tagInputRef.current?.focus()}
+                >
+                  {tags.map((tag) => (
+                    <span key={tag} className="tag-chip">
+                      {tag}
+                      <button
+                        type="button"
+                        className="tag-chip-remove"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleRemoveTag(tag);
+                        }}
+                        disabled={busy}
+                        aria-label={`Remove tag ${tag}`}
+                      >
+                        &times;
+                      </button>
+                    </span>
+                  ))}
+                  <input
+                    id="link-tags"
+                    ref={tagInputRef}
+                    type="text"
+                    className="tag-input-field"
+                    role="combobox"
+                    aria-autocomplete="list"
+                    aria-expanded={showTagSuggestions}
+                    aria-controls="tag-suggestions-listbox"
+                    aria-activedescendant={
+                      showTagSuggestions
+                        ? `tag-suggestion-${safeActiveIndex}`
+                        : undefined
+                    }
+                    autoComplete="off"
+                    placeholder={tags.length === 0 ? 'e.g. work docs' : ''}
+                    value={tagInput}
+                    onChange={handleTagInputChange}
+                    onKeyDown={handleTagKeyDown}
+                    onBlur={handleTagBlur}
+                    disabled={busy}
+                  />
+                </div>
+                {showTagSuggestions && (
+                  <ul
+                    id="tag-suggestions-listbox"
+                    role="listbox"
+                    className="tag-suggestions-dropdown"
+                  >
+                    {tagSuggestions.map((tag, index) => (
+                      <li
+                        key={tag}
+                        id={`tag-suggestion-${index}`}
+                        ref={(el) => {
+                          optionRefs.current[index] = el;
+                        }}
+                        role="option"
+                        aria-selected={index === safeActiveIndex}
+                        className={`tag-suggestion-option${
+                          index === safeActiveIndex ? ' active' : ''
+                        }`}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          selectTagSuggestion(tag);
+                        }}
+                        onMouseEnter={() => setActiveSuggestionIndex(index)}
+                      >
+                        {tag}
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
               <button
                 type="button"
@@ -396,7 +493,7 @@ export default function EditLink({ links, onDataUpdated, onUnauthorized }) {
               </button>
             </div>
             <span className="hint">
-              Separate tags with spaces, press Tab, leave the box, or click Add.
+              Separate tags with spaces, pick a suggestion with Enter/Tab, leave the box, or click Add.
             </span>
           </div>
 
