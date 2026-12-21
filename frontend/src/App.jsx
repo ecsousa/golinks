@@ -108,6 +108,7 @@ export default function App() {
           element={
             <EditLink
               links={links}
+              allTags={tags}
               onDataUpdated={handleDataUpdated}
               onUnauthorized={handleUnauthorized}
             />
@@ -118,6 +119,7 @@ export default function App() {
           element={
             <EditLink
               links={links}
+              allTags={tags}
               onDataUpdated={handleDataUpdated}
               onUnauthorized={handleUnauthorized}
             />

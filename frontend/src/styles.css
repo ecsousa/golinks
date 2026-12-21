@@ -365,9 +365,15 @@ body {
   gap: 0.5rem;
 }
 
-.tag-input-box {
+.tag-input-container {
+  position: relative;
   flex: 1;
   min-width: 0;
+}
+
+.tag-input-box {
+  width: 100%;
+  min-height: 100%;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -377,6 +383,36 @@ body {
   border: 1px solid var(--border);
   border-radius: 8px;
   cursor: text;
+}
+
+.tag-suggestions-dropdown {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 50;
+  margin: 0;
+  padding: 0.25rem;
+  list-style: none;
+  max-height: 200px;
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.14);
+}
+
+.tag-suggestion-option {
+  padding: 0.45rem 0.65rem;
+  font-size: 0.9rem;
+  border-radius: 6px;
+  cursor: pointer;
+  color: var(--text);
+}
+
+.tag-suggestion-option.active {
+  background: var(--primary);
+  color: #fff;
 }
 
 .tag-input-box:focus-within {
