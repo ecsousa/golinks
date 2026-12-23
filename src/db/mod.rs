@@ -78,6 +78,14 @@ pub struct LinksPayload {
     pub tags: Vec<String>,
 }
 
+/// Outcome of creating or updating a link for a user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveLinkResult {
+    Saved(LinksPayload),
+    Conflict,
+    Ambiguous,
+}
+
 /// Outcome of deleting a link for a user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeleteLinkResult {
@@ -631,6 +639,9 @@ impl Database {
     /// Atomically creates, updates, or renames a link and replaces its tags for `user_id`,
     /// auto-deleting any tags no longer referenced by any link of `user_id`.
     /// `is_parametrized` is derived automatically from whether `target` contains `%s`.
+    /// Returns `SaveLinkResult::Conflict` when creating or moving a link would collide with an
+    /// existing `(user_id, key, is_parametrized)` entry, and `SaveLinkResult::Ambiguous` when
+    /// `original_key` has both variants and `original_target` is omitted.
     pub async fn save_link(
         &self,
         user_id: i32,
@@ -639,28 +650,64 @@ impl Database {
         key: &str,
         target: &str,
         tags: &[String],
-    ) -> Result<LinksPayload, DbError> {
+    ) -> Result<SaveLinkResult, DbError> {
         let is_parametrized = is_target_parametrized(target);
-        let orig_is_parametrized = original_target
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(is_target_parametrized)
-            .unwrap_or(is_parametrized);
-        let rename_from = original_key
-            .map(str::trim)
-            .filter(|orig| !orig.is_empty() && (*orig != key || orig_is_parametrized != is_parametrized));
+        let orig_key = original_key.map(str::trim).filter(|s| !s.is_empty());
+        let orig_target = original_target.map(str::trim).filter(|s| !s.is_empty());
 
         match &self.backend {
             Backend::Sqlite(pool) => {
                 let mut tx = pool.begin().await?;
-                if let Some(orig) = rename_from {
+                let (rename_from, check_conflict) = if let Some(ok) = orig_key {
+                    let orig_is_param = if let Some(ot) = orig_target {
+                        Some(is_target_parametrized(ot))
+                    } else {
+                        let variants: Vec<bool> = sqlx::query_scalar(
+                            "SELECT is_parametrized FROM links WHERE user_id = ? AND link_keyword = ?",
+                        )
+                        .bind(user_id)
+                        .bind(ok)
+                        .fetch_all(&mut *tx)
+                        .await?;
+                        if variants.len() > 1 {
+                            return Ok(SaveLinkResult::Ambiguous);
+                        }
+                        variants.into_iter().next()
+                    };
+                    match orig_is_param {
+                        Some(oip) if ok != key || oip != is_parametrized => {
+                            (Some((ok, oip)), true)
+                        }
+                        Some(_) => (None, false),
+                        None => (None, true),
+                    }
+                } else {
+                    (None, true)
+                };
+
+                if check_conflict {
+                    let exists: Option<i32> = sqlx::query_scalar(
+                        "SELECT 1 FROM links \
+                         WHERE user_id = ? AND link_keyword = ? AND is_parametrized = ?",
+                    )
+                    .bind(user_id)
+                    .bind(key)
+                    .bind(is_parametrized)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if exists.is_some() {
+                        return Ok(SaveLinkResult::Conflict);
+                    }
+                }
+
+                if let Some((orig, orig_is_param)) = rename_from {
                     sqlx::query(
                         "DELETE FROM links \
                          WHERE user_id = ? AND link_keyword = ? AND is_parametrized = ?",
                     )
                     .bind(user_id)
                     .bind(orig)
-                    .bind(orig_is_parametrized)
+                    .bind(orig_is_param)
                     .execute(&mut *tx)
                     .await?;
                 }
@@ -741,14 +788,56 @@ impl Database {
             }
             Backend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
-                if let Some(orig) = rename_from {
+                let (rename_from, check_conflict) = if let Some(ok) = orig_key {
+                    let orig_is_param = if let Some(ot) = orig_target {
+                        Some(is_target_parametrized(ot))
+                    } else {
+                        let variants: Vec<bool> = sqlx::query_scalar(
+                            "SELECT is_parametrized FROM links WHERE user_id = $1 AND link_keyword = $2",
+                        )
+                        .bind(user_id)
+                        .bind(ok)
+                        .fetch_all(&mut *tx)
+                        .await?;
+                        if variants.len() > 1 {
+                            return Ok(SaveLinkResult::Ambiguous);
+                        }
+                        variants.into_iter().next()
+                    };
+                    match orig_is_param {
+                        Some(oip) if ok != key || oip != is_parametrized => {
+                            (Some((ok, oip)), true)
+                        }
+                        Some(_) => (None, false),
+                        None => (None, true),
+                    }
+                } else {
+                    (None, true)
+                };
+
+                if check_conflict {
+                    let exists: Option<i32> = sqlx::query_scalar(
+                        "SELECT 1 FROM links \
+                         WHERE user_id = $1 AND link_keyword = $2 AND is_parametrized = $3",
+                    )
+                    .bind(user_id)
+                    .bind(key)
+                    .bind(is_parametrized)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if exists.is_some() {
+                        return Ok(SaveLinkResult::Conflict);
+                    }
+                }
+
+                if let Some((orig, orig_is_param)) = rename_from {
                     sqlx::query(
                         "DELETE FROM links \
                          WHERE user_id = $1 AND link_keyword = $2 AND is_parametrized = $3",
                     )
                     .bind(user_id)
                     .bind(orig)
-                    .bind(orig_is_parametrized)
+                    .bind(orig_is_param)
                     .execute(&mut *tx)
                     .await?;
                 }
@@ -829,10 +918,10 @@ impl Database {
             }
         }
 
-        self.list_links(user_id).await
+        Ok(SaveLinkResult::Saved(self.list_links(user_id).await?))
     }
 
-    /// Deletes a link for `user_id` by `keyword` (and optional `target` to disambiguate
+    /// Deletes a link for `user_id` by `keyword` (and optional exact `target` to disambiguate
     /// parametrized vs non-parametrized variants) and prunes any newly unused tags for `user_id`.
     pub async fn delete_link(
         &self,
@@ -840,22 +929,19 @@ impl Database {
         keyword: &str,
         target: Option<&str>,
     ) -> Result<DeleteLinkResult, DbError> {
-        let target_is_parametrized = target
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(is_target_parametrized);
+        let exact_target = target.map(str::trim).filter(|t| !t.is_empty());
 
         let rows_affected = match &self.backend {
             Backend::Sqlite(pool) => {
                 let mut tx = pool.begin().await?;
-                let affected = if let Some(is_param) = target_is_parametrized {
+                let affected = if let Some(target_url) = exact_target {
                     sqlx::query(
                         "DELETE FROM links \
-                         WHERE user_id = ? AND link_keyword = ? AND is_parametrized = ?",
+                         WHERE user_id = ? AND link_keyword = ? AND link_target = ?",
                     )
                     .bind(user_id)
                     .bind(keyword)
-                    .bind(is_param)
+                    .bind(target_url)
                     .execute(&mut *tx)
                     .await?
                     .rows_affected()
@@ -892,14 +978,14 @@ impl Database {
             }
             Backend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
-                let affected = if let Some(is_param) = target_is_parametrized {
+                let affected = if let Some(target_url) = exact_target {
                     sqlx::query(
                         "DELETE FROM links \
-                         WHERE user_id = $1 AND link_keyword = $2 AND is_parametrized = $3",
+                         WHERE user_id = $1 AND link_keyword = $2 AND link_target = $3",
                     )
                     .bind(user_id)
                     .bind(keyword)
-                    .bind(is_param)
+                    .bind(target_url)
                     .execute(&mut *tx)
                     .await?
                     .rows_affected()
@@ -975,8 +1061,8 @@ impl Database {
                         separated.push_bind(gram);
                     }
                     separated.push_unseparated(
-                        ") GROUP BY l.link_id, l.link_keyword, l.link_target \
-                         ORDER BY COUNT(*) DESC, l.link_keyword ASC LIMIT ",
+                        ") GROUP BY l.link_id, l.link_keyword, l.link_target, l.is_parametrized \
+                         ORDER BY COUNT(*) DESC, l.link_keyword ASC, l.is_parametrized ASC LIMIT ",
                     );
                     qb.push_bind(limit_i64);
                     qb.build_query_as::<(String, String)>()
@@ -997,8 +1083,8 @@ impl Database {
                         separated.push_bind(gram);
                     }
                     separated.push_unseparated(
-                        ") GROUP BY l.link_id, l.link_keyword, l.link_target \
-                         ORDER BY COUNT(*) DESC, l.link_keyword ASC LIMIT ",
+                        ") GROUP BY l.link_id, l.link_keyword, l.link_target, l.is_parametrized \
+                         ORDER BY COUNT(*) DESC, l.link_keyword ASC, l.is_parametrized ASC LIMIT ",
                     );
                     qb.push_bind(limit_i64);
                     qb.build_query_as::<(String, String)>()
@@ -1031,7 +1117,7 @@ impl Database {
                 sqlx::query_as::<_, (String, String)>(
                     "SELECT link_keyword, link_target FROM links \
                      WHERE user_id = ? AND LOWER(link_keyword) LIKE ? ESCAPE '\\' \
-                     ORDER BY link_keyword ASC LIMIT ?",
+                     ORDER BY link_keyword ASC, is_parametrized ASC LIMIT ?",
                 )
                 .bind(user_id)
                 .bind(&pattern)
@@ -1043,7 +1129,7 @@ impl Database {
                 sqlx::query_as::<_, (String, String)>(
                     "SELECT link_keyword, link_target FROM links \
                      WHERE user_id = $1 AND LOWER(link_keyword) LIKE $2 ESCAPE '\\' \
-                     ORDER BY link_keyword ASC LIMIT $3",
+                     ORDER BY link_keyword ASC, is_parametrized ASC LIMIT $3",
                 )
                 .bind(user_id)
                 .bind(&pattern)
@@ -1326,10 +1412,13 @@ mod tests {
         let user = db.sync_user("golinks", &secret).await.expect("sync user");
         let uid = user.user_id;
 
-        let payload = db
+        let SaveLinkResult::Saved(payload) = db
             .save_link(uid, None, None, "docs", "https://docs.example.com", &[])
             .await
-            .expect("insert docs");
+            .expect("insert docs")
+        else {
+            panic!("expected saved docs");
+        };
         assert_eq!(
             payload,
             LinksPayload {
@@ -1342,10 +1431,13 @@ mod tests {
             }
         );
 
-        let payload = db
+        let SaveLinkResult::Saved(payload) = db
             .save_link(uid, None, None, "gh", "https://github.com/%s", &[])
             .await
-            .expect("insert gh");
+            .expect("insert gh")
+        else {
+            panic!("expected saved gh");
+        };
         assert_eq!(
             payload.links,
             vec![
@@ -1362,9 +1454,17 @@ mod tests {
             ]
         );
 
-        // Rename "gh" (parametrized) onto existing key "docs" (non-parametrized) atomically removes "gh" and overwrites "docs".
-        let payload = db
-            .save_link(
+        // Creating a duplicate (same keyword and parameter mode) returns Conflict.
+        assert_eq!(
+            db.save_link(uid, None, None, "docs", "https://other-docs.example.com", &[])
+                .await
+                .expect("duplicate docs"),
+            SaveLinkResult::Conflict
+        );
+
+        // Renaming "gh" (parametrized) onto existing static "docs" returns Conflict and leaves both intact.
+        assert_eq!(
+            db.save_link(
                 uid,
                 Some("gh"),
                 Some("https://github.com/%s"),
@@ -1373,33 +1473,71 @@ mod tests {
                 &[],
             )
             .await
-            .expect("rename gh onto docs");
-        assert_eq!(
-            payload.links,
-            vec![LinkEntry {
-                key: "docs".to_string(),
-                target: "https://new-docs.example.com".to_string(),
-                tags: vec![],
-            }]
+            .expect("rename gh onto existing static docs"),
+            SaveLinkResult::Conflict
         );
-
         assert_eq!(
             db.get_link_target(uid, "docs", false)
                 .await
                 .expect("get docs target"),
-            Some("https://new-docs.example.com".to_string())
+            Some("https://docs.example.com".to_string())
         );
         assert_eq!(
-            db.get_link_target(uid, "docs", true)
+            db.get_link_target(uid, "gh", true)
                 .await
-                .expect("get docs parametrized target"),
-            None
+                .expect("get gh target"),
+            Some("https://github.com/%s".to_string())
+        );
+
+        // Renaming "gh" to unused static keyword "newdocs" succeeds and removes "gh".
+        let SaveLinkResult::Saved(payload) = db
+            .save_link(
+                uid,
+                Some("gh"),
+                Some("https://github.com/%s"),
+                "newdocs",
+                "https://new-docs.example.com",
+                &[],
+            )
+            .await
+            .expect("rename gh to newdocs")
+        else {
+            panic!("expected saved newdocs");
+        };
+        assert_eq!(
+            payload.links,
+            vec![
+                LinkEntry {
+                    key: "docs".to_string(),
+                    target: "https://docs.example.com".to_string(),
+                    tags: vec![],
+                },
+                LinkEntry {
+                    key: "newdocs".to_string(),
+                    target: "https://new-docs.example.com".to_string(),
+                    tags: vec![],
+                },
+            ]
         );
         assert_eq!(
             db.get_link_target(uid, "gh", true)
                 .await
                 .expect("get gh target"),
             None
+        );
+
+        // Deleting with wrong target returns NotFound and leaves link intact.
+        assert_eq!(
+            db.delete_link(uid, "docs", Some("https://wrong.invalid"))
+                .await
+                .expect("delete docs wrong target"),
+            DeleteLinkResult::NotFound
+        );
+        assert_eq!(
+            db.get_link_target(uid, "docs", false)
+                .await
+                .expect("docs still present"),
+            Some("https://docs.example.com".to_string())
         );
 
         assert_eq!(
@@ -1410,9 +1548,22 @@ mod tests {
         );
 
         assert_eq!(
-            db.delete_link(uid, "docs", Some("https://new-docs.example.com"))
+            db.delete_link(uid, "docs", Some("https://docs.example.com"))
                 .await
                 .expect("delete docs"),
+            DeleteLinkResult::Deleted(LinksPayload {
+                links: vec![LinkEntry {
+                    key: "newdocs".to_string(),
+                    target: "https://new-docs.example.com".to_string(),
+                    tags: vec![],
+                }],
+                tags: vec![],
+            })
+        );
+        assert_eq!(
+            db.delete_link(uid, "newdocs", Some("https://new-docs.example.com"))
+                .await
+                .expect("delete newdocs"),
             DeleteLinkResult::Deleted(LinksPayload {
                 links: vec![],
                 tags: vec![],
@@ -1447,7 +1598,7 @@ mod tests {
         .await
         .expect("insert static gh");
 
-        let payload = db
+        let SaveLinkResult::Saved(payload) = db
             .save_link(
                 uid,
                 None,
@@ -1457,7 +1608,10 @@ mod tests {
                 &["search".to_string()],
             )
             .await
-            .expect("insert parametrized gh");
+            .expect("insert parametrized gh")
+        else {
+            panic!("expected saved parametrized gh");
+        };
 
         assert_eq!(
             payload.links,
@@ -1484,7 +1638,7 @@ mod tests {
         );
 
         // Updating static gh does not touch parametrized gh.
-        let updated = db
+        let SaveLinkResult::Saved(updated) = db
             .save_link(
                 uid,
                 Some("gh"),
@@ -1494,8 +1648,26 @@ mod tests {
                 &["code".to_string()],
             )
             .await
-            .expect("update static gh");
+            .expect("update static gh")
+        else {
+            panic!("expected saved static gh");
+        };
         assert_eq!(updated.links.len(), 2);
+
+        // Editing static gh to add %s when parametrized gh already exists returns Conflict and preserves both.
+        assert_eq!(
+            db.save_link(
+                uid,
+                Some("gh"),
+                Some("https://github.com/dashboard"),
+                "gh",
+                "https://github.com/pulls?q=%s",
+                &["code".to_string()],
+            )
+            .await
+            .expect("conflict toggling %s"),
+            SaveLinkResult::Conflict
+        );
         assert_eq!(
             db.get_link_target(uid, "gh", false).await.unwrap(),
             Some("https://github.com/dashboard".to_string())
@@ -1503,6 +1675,21 @@ mod tests {
         assert_eq!(
             db.get_link_target(uid, "gh", true).await.unwrap(),
             Some("https://github.com/search?q=%s".to_string())
+        );
+
+        // Updating without originalTarget when both variants exist returns Ambiguous.
+        assert_eq!(
+            db.save_link(
+                uid,
+                Some("gh"),
+                None,
+                "gh",
+                "https://github.com/other",
+                &[],
+            )
+            .await
+            .expect("ambiguous save"),
+            SaveLinkResult::Ambiguous
         );
 
         // Deleting without target is ambiguous when both variants exist.
@@ -1527,6 +1714,31 @@ mod tests {
                 tags: vec!["search".to_string()],
             })
         );
+
+        // With only parametrized gh left, saving without originalTarget and removing %s
+        // cleanly converts it without leaving an orphan.
+        let SaveLinkResult::Saved(converted) = db
+            .save_link(
+                uid,
+                Some("gh"),
+                None,
+                "gh",
+                "https://github.com/home",
+                &["home".to_string()],
+            )
+            .await
+            .expect("convert sole variant without originalTarget")
+        else {
+            panic!("expected converted gh");
+        };
+        assert_eq!(
+            converted.links,
+            vec![LinkEntry {
+                key: "gh".to_string(),
+                target: "https://github.com/home".to_string(),
+                tags: vec!["home".to_string()],
+            }]
+        );
     }
 
     #[tokio::test]
@@ -1538,7 +1750,7 @@ mod tests {
             .expect("sync user");
         let uid = user.user_id;
 
-        let p1 = db
+        let SaveLinkResult::Saved(p1) = db
             .save_link(
                 uid,
                 None,
@@ -1548,11 +1760,14 @@ mod tests {
                 &["work".to_string(), "docs".to_string()],
             )
             .await
-            .expect("insert docs with tags");
+            .expect("insert docs with tags")
+        else {
+            panic!("expected saved p1");
+        };
         assert_eq!(p1.links[0].tags, vec!["docs", "work"]);
         assert_eq!(p1.tags, vec!["docs", "work"]);
 
-        let p2 = db
+        let SaveLinkResult::Saved(p2) = db
             .save_link(
                 uid,
                 None,
@@ -1562,12 +1777,15 @@ mod tests {
                 &["tools".to_string(), "work".to_string()],
             )
             .await
-            .expect("insert gh with tags");
+            .expect("insert gh with tags")
+        else {
+            panic!("expected saved p2");
+        };
         assert_eq!(p2.links[1].tags, vec!["tools", "work"]);
         assert_eq!(p2.tags, vec!["docs", "tools", "work"]);
 
         // Removing "docs" tag from "docs" link auto-deletes unused "docs" tag.
-        let p3 = db
+        let SaveLinkResult::Saved(p3) = db
             .save_link(
                 uid,
                 Some("docs"),
@@ -1577,33 +1795,45 @@ mod tests {
                 &["work".to_string()],
             )
             .await
-            .expect("update docs tags");
+            .expect("update docs tags")
+        else {
+            panic!("expected saved p3");
+        };
         assert_eq!(p3.links[0].tags, vec!["work"]);
         assert_eq!(p3.tags, vec!["tools", "work"]);
 
-        // Renaming "gh" onto "docs" replaces tags and auto-deletes unused "tools" and "work".
-        let p4 = db
+        // Renaming "gh" to new key "eng" replaces tags and auto-deletes unused "tools".
+        let SaveLinkResult::Saved(p4) = db
             .save_link(
                 uid,
                 Some("gh"),
                 Some("https://github.com/%s"),
-                "docs",
+                "eng",
                 "https://eng.example.com",
                 &["eng".to_string()],
             )
             .await
-            .expect("rename gh onto docs with new tag");
-        assert_eq!(p4.links.len(), 1);
-        assert_eq!(p4.links[0].tags, vec!["eng"]);
-        assert_eq!(p4.tags, vec!["eng"]);
+            .expect("rename gh to eng with new tag")
+        else {
+            panic!("expected saved p4");
+        };
+        assert_eq!(p4.links.len(), 2);
+        assert_eq!(p4.tags, vec!["eng", "work"]);
 
-        // Deleting the last link auto-deletes "eng".
-        let DeleteLinkResult::Deleted(p5) = db
-            .delete_link(uid, "docs", Some("https://eng.example.com"))
+        // Deleting both links auto-deletes remaining tags.
+        let DeleteLinkResult::Deleted(_) = db
+            .delete_link(uid, "docs", Some("https://docs.example.com"))
             .await
             .expect("delete docs")
         else {
-            panic!("expected deleted");
+            panic!("expected deleted docs");
+        };
+        let DeleteLinkResult::Deleted(p5) = db
+            .delete_link(uid, "eng", Some("https://eng.example.com"))
+            .await
+            .expect("delete eng")
+        else {
+            panic!("expected deleted eng");
         };
         assert!(p5.links.is_empty());
         assert!(p5.tags.is_empty());
@@ -1972,7 +2202,7 @@ mod tests {
             .expect("sync postgres user");
         assert!(user.user_id > 0);
 
-        let payload = db
+        let SaveLinkResult::Saved(payload) = db
             .save_link(
                 user.user_id,
                 None,
@@ -1982,7 +2212,10 @@ mod tests {
                 &["work".to_string()],
             )
             .await
-            .expect("save postgres link");
+            .expect("save postgres link")
+        else {
+            panic!("expected saved postgres link");
+        };
         assert_eq!(
             payload.links.iter().find(|e| e.key == "docs"),
             Some(&LinkEntry {

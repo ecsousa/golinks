@@ -176,12 +176,12 @@ export default function Settings({ onUnauthorized }) {
                   disabled={busy}
                 />
                 <span className="hint">
-                  Optional. When set, unmatched go-links (and static links
-                  without <code>%s</code> given extra parameters) redirect here
-                  with <code>%s</code> replaced by your entire query, allowing{' '}
-                  <code>golinks</code> to act as your browser&apos;s default
-                  search engine. Leave empty to open the create-link page on
-                  misses.
+                  Optional. When set, unmatched go-links (including queries with
+                  parameters when no <code>%s</code> link is defined for that
+                  keyword) redirect here with <code>%s</code> replaced by your
+                  entire query, allowing <code>golinks</code> to act as your
+                  browser&apos;s default search engine. Leave empty to open the
+                  create-link page on misses.
                 </span>
               </div>
 

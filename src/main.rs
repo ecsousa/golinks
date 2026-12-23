@@ -17,14 +17,12 @@ use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{get, post};
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::db::config::{AppConfig, AuthConfig, DbConfig};
-use crate::db::{Database, DeleteLinkResult, User};
+use crate::db::{Database, DeleteLinkResult, SaveLinkResult, User, is_target_parametrized};
 use crate::oidc::{OidcError, OidcService, build_clear_state_cookie, sanitize_next_path};
 
 const DEFAULT_FAVICON_ICO_BYTES: &[u8] = include_bytes!("../assets/favicon.ico");
@@ -32,11 +30,7 @@ const DEFAULT_FAVICON_PNG_BYTES: &[u8] = include_bytes!("../assets/favicon.png")
 const MAX_LINK_KEY_CHARS: usize = 32;
 const MAX_LINK_TARGET_CHARS: usize = 512;
 const MAX_TAG_CHARS: usize = 32;
-const PENDING_QUERY_COOKIE_NAME: &str = "golinks_pending_query";
-const PENDING_QUERY_TTL_SECS: u64 = 60;
-const MAX_PENDING_QUERY_COOKIE_BYTES: usize = 2048;
 const SUGGEST_CANDIDATE_LIMIT: usize = 25;
-const SUGGEST_RESULT_LIMIT: usize = 3;
 const OPENSEARCH_GOLINKS_LIMIT: usize = 5;
 const OPENSEARCH_TOTAL_LIMIT: usize = 10;
 
@@ -137,11 +131,6 @@ struct SearchQuery {
 }
 
 #[derive(Deserialize)]
-struct SuggestLinksQuery {
-    keyword: Option<String>,
-}
-
-#[derive(Deserialize)]
 struct OpenSearchQuery {
     s: Option<String>,
 }
@@ -224,31 +213,6 @@ fn issue_session_cookie(state: &AppState, user: &User) -> HeaderValue {
     let jwt = auth::sign_session_jwt(&user.user_name, &user.user_secret, now, state.session_ttl_secs);
     let cookie = auth::build_auth_cookie(&jwt, state.session_ttl_secs, state.secure_cookie);
     HeaderValue::from_str(&cookie).expect("valid Set-Cookie header")
-}
-
-fn build_clear_pending_query_cookie(secure: bool) -> HeaderValue {
-    let secure_attr = if secure { "; Secure" } else { "" };
-    let cookie = format!(
-        "{PENDING_QUERY_COOKIE_NAME}=; SameSite=Lax; Path=/; Max-Age=0{secure_attr}"
-    );
-    HeaderValue::from_str(&cookie).expect("valid clear pending query Set-Cookie header")
-}
-
-fn build_pending_query_cookie(key: &str, rest_raw: &str, secure: bool) -> HeaderValue {
-    let payload = json!({ "key": key, "rest": rest_raw });
-    let mut encoded = URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes());
-    if encoded.len() > MAX_PENDING_QUERY_COOKIE_BYTES {
-        let fallback = json!({ "key": key, "rest": "" });
-        encoded = URL_SAFE_NO_PAD.encode(fallback.to_string().as_bytes());
-        if encoded.len() > MAX_PENDING_QUERY_COOKIE_BYTES {
-            return build_clear_pending_query_cookie(secure);
-        }
-    }
-    let secure_attr = if secure { "; Secure" } else { "" };
-    let cookie = format!(
-        "{PENDING_QUERY_COOKIE_NAME}={encoded}; SameSite=Lax; Path=/; Max-Age={PENDING_QUERY_TTL_SECS}{secure_attr}"
-    );
-    HeaderValue::from_str(&cookie).expect("valid pending query Set-Cookie header")
 }
 
 async fn load_single_user(state: &AppState, active_user_id: i32) -> Result<User, Response> {
@@ -631,7 +595,6 @@ async fn handle_search(
         Some(idx) => (&trimmed_start[..idx], &trimmed_start[idx + 1..]),
         None => (trimmed_start, ""),
     };
-    let rest_for_cookie = utf8_percent_encode(decoded_rest, NON_ALPHANUMERIC).to_string();
 
     resolve_and_redirect(
         &state,
@@ -641,7 +604,6 @@ async fn handle_search(
         trimmed_start,
         link_key,
         decoded_rest,
-        &rest_for_cookie,
     )
     .await
 }
@@ -659,40 +621,6 @@ async fn handle_get_links(State(state): State<AppState>, headers: HeaderMap) -> 
         }
         Err(err) => {
             eprintln!("Database error listing links: {err}");
-            json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
-        }
-    }
-}
-
-async fn handle_suggest_links(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(query): Query<SuggestLinksQuery>,
-) -> Response {
-    let (user, refreshed_cookie) = match authenticate_session(&state, &headers).await {
-        Ok(Some(auth_res)) => auth_res,
-        Ok(None) => return unauthorized_json(&state),
-        Err(resp) => return resp,
-    };
-    let keyword = query.keyword.as_deref().unwrap_or("").trim();
-    if keyword.is_empty() {
-        let resp = (StatusCode::OK, Json(json!({ "suggestions": [] }))).into_response();
-        return with_set_cookie(resp, refreshed_cookie);
-    }
-    match state
-        .db
-        .find_similar_link_candidates(user.user_id, keyword, SUGGEST_CANDIDATE_LIMIT)
-        .await
-    {
-        Ok(candidates) => {
-            let suggestions =
-                similarity::rank_suggestions(keyword, candidates, SUGGEST_RESULT_LIMIT);
-            let resp =
-                (StatusCode::OK, Json(json!({ "suggestions": suggestions }))).into_response();
-            with_set_cookie(resp, refreshed_cookie)
-        }
-        Err(err) => {
-            eprintln!("Database error suggesting links for '{keyword}': {err}");
             json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
         }
     }
@@ -938,10 +866,22 @@ async fn handle_save_link(
         )
         .await
     {
-        Ok(payload) => {
+        Ok(SaveLinkResult::Saved(payload)) => {
             let resp = (StatusCode::OK, Json(payload)).into_response();
             with_set_cookie(resp, refreshed_cookie)
         }
+        Ok(SaveLinkResult::Conflict) => {
+            let msg = if is_target_parametrized(&target) {
+                "A link with this keyword (with %s) already exists."
+            } else {
+                "A link with this keyword (without %s) already exists."
+            };
+            json_error(StatusCode::CONFLICT, msg)
+        }
+        Ok(SaveLinkResult::Ambiguous) => json_error(
+            StatusCode::BAD_REQUEST,
+            "Multiple links exist for this keyword; specify originalTarget to update.",
+        ),
         Err(err) => {
             eprintln!("Database error saving link: {err}");
             json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
@@ -1076,7 +1016,6 @@ async fn resolve_and_redirect(
     decoded_full_input: &str,
     link_key: &str,
     decoded_rest: &str,
-    rest_raw_for_cookie: &str,
 ) -> Response {
     let has_param = !decoded_rest.trim().is_empty();
     let template = match state
@@ -1127,10 +1066,7 @@ async fn resolve_and_redirect(
                 );
             }
             let resp = (StatusCode::FOUND, [(header::LOCATION, edit_location)]).into_response();
-            let pending_cookie =
-                build_pending_query_cookie(link_key, rest_raw_for_cookie, state.secure_cookie);
-            let resp = with_set_cookie(resp, refreshed_cookie);
-            return with_set_cookie(resp, pending_cookie);
+            return with_set_cookie(resp, refreshed_cookie);
         }
         Err(err) => {
             eprintln!("Database error looking up link '{}': {err}", link_key);
@@ -1196,7 +1132,6 @@ async fn handle_favicon_png() -> Response {
 pub fn build_router(state: AppState) -> Router {
     let api_router = Router::new()
         .route("/getLinks", get(handle_get_links))
-        .route("/suggestLinks", get(handle_suggest_links))
         .route("/getConfig", get(handle_get_config))
         .route("/login", post(handle_login))
         .route("/saveLink", post(handle_save_link))
@@ -1750,8 +1685,8 @@ mod tests {
             .unwrap();
         assert_eq!(rename_resp.status(), StatusCode::OK);
 
-        // saveLink (rename github onto existing key docs)
-        let overwrite_resp = app
+        // saveLink (rename github onto existing key docs -> 409 Conflict, leaving both intact)
+        let conflict_resp = app
             .clone()
             .oneshot(
                 Request::builder()
@@ -1766,7 +1701,25 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(overwrite_resp.status(), StatusCode::OK);
+        assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+
+        // deleteLink (wrong target returns 404 and leaves link intact)
+        let wrong_target_del = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/a/deleteLink")
+                    .header(header::COOKIE, &cookie_hdr)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"key":"docs","target":"https://wrong.invalid"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_target_del.status(), StatusCode::NOT_FOUND);
 
         // deleteLink (missing returns 404)
         let missing_del_resp = app
@@ -1777,7 +1730,7 @@ mod tests {
                     .uri("/a/deleteLink")
                     .header(header::COOKIE, &cookie_hdr)
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"key":"github"}"#))
+                    .body(Body::from(r#"{"key":"nonexistent"}"#))
                     .unwrap(),
             )
             .await
@@ -1786,6 +1739,7 @@ mod tests {
 
         // deleteLink (existing m)
         let del_resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -1799,6 +1753,19 @@ mod tests {
             .unwrap();
         assert_eq!(del_resp.status(), StatusCode::OK);
 
+        // GET /a/suggestLinks is removed and returns 404 when authenticated.
+        let suggest_removed = app
+            .oneshot(
+                Request::builder()
+                    .uri("/a/suggestLinks?keyword=doc")
+                    .header(header::COOKIE, &cookie_hdr)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(suggest_removed.status(), StatusCode::NOT_FOUND);
+
         // Reopen a fresh Database connection to verify persistence on disk.
         let reopened = Database::connect(&DbConfig::Sqlite {
             path: db_path.to_string_lossy().into_owned(),
@@ -1807,15 +1774,22 @@ mod tests {
         .unwrap();
         let payload = reopened.list_links(user_id).await.unwrap();
         assert!(!payload.links.iter().any(|e| e.key == "gh"));
-        assert!(!payload.links.iter().any(|e| e.key == "github"));
         assert!(!payload.links.iter().any(|e| e.key == "m"));
+        assert_eq!(
+            payload
+                .links
+                .iter()
+                .find(|e| e.key == "github")
+                .map(|e| e.target.as_str()),
+            Some("https://github.com/%s")
+        );
         assert_eq!(
             payload
                 .links
                 .iter()
                 .find(|e| e.key == "docs")
                 .map(|e| e.target.as_str()),
-            Some("https://new-docs.example.com")
+            Some("https://docs.example.com")
         );
         assert_eq!(
             payload
@@ -1918,6 +1892,42 @@ mod tests {
             with_param.headers().get(header::LOCATION).unwrap(),
             "https://www.google.com/search?q=rust+lang"
         );
+
+        // Editing static google to add %s when parametrized google already exists returns 409 Conflict
+        let toggle_conflict = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/a/saveLink")
+                    .header(header::COOKIE, &cookie_hdr)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"originalKey":"google","originalTarget":"https://www.google.com","key":"google","target":"https://www.google.com/images?q=%s"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(toggle_conflict.status(), StatusCode::CONFLICT);
+
+        // Updating without originalTarget when both variants exist returns 400 Bad Request
+        let ambiguous_save = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/a/saveLink")
+                    .header(header::COOKIE, &cookie_hdr)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"originalKey":"google","key":"google","target":"https://www.google.com/home"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ambiguous_save.status(), StatusCode::BAD_REQUEST);
 
         // Delete without target is ambiguous (400)
         let ambiguous_del = app
@@ -2957,228 +2967,6 @@ mod tests {
         assert!(normalize_and_validate_tags(&[expanding]).is_err());
     }
 
-    #[tokio::test]
-    async fn suggest_links_requires_auth_and_returns_top_three_for_current_user() {
-        let (state, _server, _dir) = oidc_test_state().await;
-        let alice_secret = auth::generate_random_user_secret();
-        let bob_secret = auth::generate_random_user_secret();
-        let alice = state
-            .db
-            .get_or_create_user("alice", &alice_secret)
-            .await
-            .unwrap();
-        let bob = state
-            .db
-            .get_or_create_user("bob", &bob_secret)
-            .await
-            .unwrap();
-
-        for (k, t) in [
-            ("google", "https://example.com/google"),
-            ("gdocs", "https://example.com/gdocs"),
-            ("docs", "https://example.com/docs"),
-            ("api-docs", "https://example.com/api-docs"),
-            ("work-docs", "https://example.com/work-docs"),
-            ("notes", "https://example.com/notes"),
-        ] {
-            state
-                .db
-                .save_link(alice.user_id, None, None, k, t, &[])
-                .await
-                .unwrap();
-        }
-        state
-            .db
-            .save_link(
-                bob.user_id,
-                None,
-                None,
-                "calendar",
-                "https://bob.example.com/cal",
-                &[],
-            )
-            .await
-            .unwrap();
-
-        let now = auth::current_unix_secs();
-        let alice_cookie = format!(
-            "golinks_auth={}",
-            auth::sign_session_jwt("alice", &alice_secret, now, TEST_SESSION_TTL_SECS)
-        );
-        let bob_cookie = format!(
-            "golinks_auth={}",
-            auth::sign_session_jwt("bob", &bob_secret, now, TEST_SESSION_TTL_SECS)
-        );
-        let app = build_router(state);
-
-        // Unauthenticated -> 401 with oidcEnabled
-        let unauth = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/a/suggestLinks?keyword=gogle")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
-        let unauth_body: serde_json::Value =
-            serde_json::from_str(&body_text(unauth).await).unwrap();
-        assert_eq!(unauth_body["oidcEnabled"], json!(true));
-
-        // Authenticated typo match -> google first, refreshes golinks_auth
-        let typo_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/a/suggestLinks?keyword=gogle")
-                    .header(header::COOKIE, &alice_cookie)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(typo_resp.status(), StatusCode::OK);
-        let set_cookies: Vec<&str> = typo_resp
-            .headers()
-            .get_all(header::SET_COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .collect();
-        assert!(set_cookies.iter().any(|c| c.starts_with("golinks_auth=")));
-        let typo_body: serde_json::Value =
-            serde_json::from_str(&body_text(typo_resp).await).unwrap();
-        let suggestions = typo_body["suggestions"].as_array().unwrap();
-        assert_eq!(suggestions[0]["key"], json!("google"));
-        assert_eq!(suggestions[0]["target"], json!("https://example.com/google"));
-
-        // Partial match capped at 3
-        let partial_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/a/suggestLinks?keyword=doc")
-                    .header(header::COOKIE, &alice_cookie)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(partial_resp.status(), StatusCode::OK);
-        let partial_body: serde_json::Value =
-            serde_json::from_str(&body_text(partial_resp).await).unwrap();
-        assert_eq!(partial_body["suggestions"].as_array().unwrap().len(), 3);
-
-        // Multi-user isolation: Bob must not see Alice's google link
-        let bob_resp = app
-            .oneshot(
-                Request::builder()
-                    .uri("/a/suggestLinks?keyword=gogle")
-                    .header(header::COOKIE, &bob_cookie)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(bob_resp.status(), StatusCode::OK);
-        let bob_body: serde_json::Value =
-            serde_json::from_str(&body_text(bob_resp).await).unwrap();
-        assert_eq!(bob_body["suggestions"], json!([]));
-    }
-
-    #[tokio::test]
-    async fn redirect_miss_sets_pending_query_cookie_with_param_and_clears_without_param() {
-        use base64::Engine as _;
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-
-        let (state, _dir) = test_state(true).await;
-        let cookie = make_jwt_cookie("golinks", "someSuperSecretValue");
-        let app = build_router(state);
-
-        // Miss with %s parameter containing special characters -> clean /#/edit/gogle + pending cookie
-        let resp_with_param = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/g?q=gogle%20c%2B%2B%20docs")
-                    .header(header::COOKIE, &cookie)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp_with_param.status(), StatusCode::FOUND);
-        assert_eq!(
-            resp_with_param.headers().get(header::LOCATION).unwrap(),
-            "/#/edit/gogle"
-        );
-        let pending_header = resp_with_param
-            .headers()
-            .get_all(header::SET_COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .find(|c| c.starts_with("golinks_pending_query="))
-            .expect("expected golinks_pending_query Set-Cookie")
-            .to_string();
-        assert!(pending_header.contains("SameSite=Lax"));
-        assert!(pending_header.contains("Path=/"));
-        assert!(pending_header.contains("Max-Age=60"));
-        assert!(pending_header.contains("; Secure"));
-        assert!(!pending_header.contains("HttpOnly"));
-
-        let raw_val = pending_header
-            .strip_prefix("golinks_pending_query=")
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap();
-        let decoded_bytes = URL_SAFE_NO_PAD.decode(raw_val).expect("valid base64url");
-        let payload: serde_json::Value = serde_json::from_slice(&decoded_bytes).unwrap();
-        assert_eq!(payload["key"], json!("gogle"));
-        assert_eq!(payload["rest"], json!("c%2B%2B%20docs"));
-
-        // Miss without parameter -> clean /#/edit/gogle + pending cookie with empty rest
-        let resp_no_param = app
-            .oneshot(
-                Request::builder()
-                    .uri("/g?q=gogle")
-                    .header(header::COOKIE, &cookie)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp_no_param.status(), StatusCode::FOUND);
-        assert_eq!(
-            resp_no_param.headers().get(header::LOCATION).unwrap(),
-            "/#/edit/gogle"
-        );
-        let no_param_header = resp_no_param
-            .headers()
-            .get_all(header::SET_COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .find(|c| c.starts_with("golinks_pending_query="))
-            .expect("expected golinks_pending_query Set-Cookie on parameterless miss")
-            .to_string();
-        assert!(no_param_header.contains("Max-Age=60"));
-        assert!(no_param_header.contains("; Secure"));
-        let no_param_val = no_param_header
-            .strip_prefix("golinks_pending_query=")
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap();
-        let no_param_bytes = URL_SAFE_NO_PAD
-            .decode(no_param_val)
-            .expect("valid base64url");
-        let no_param_payload: serde_json::Value =
-            serde_json::from_slice(&no_param_bytes).unwrap();
-        assert_eq!(no_param_payload["key"], json!("gogle"));
-        assert_eq!(no_param_payload["rest"], json!(""));
-    }
-
     #[test]
     fn validate_fallback_search_url_rules() {
         assert_eq!(validate_fallback_search_url(""), Ok(None));
@@ -3414,11 +3202,6 @@ mod tests {
             .filter_map(|v| v.to_str().ok())
             .collect();
         assert!(set_cookies.iter().any(|c| c.starts_with("golinks_auth=")));
-        assert!(
-            !set_cookies
-                .iter()
-                .any(|c| c.starts_with("golinks_pending_query="))
-        );
 
         // Multi-word miss -> entire text substituted
         let multi_miss = app
@@ -3492,7 +3275,7 @@ mod tests {
             "https://www.google.com/search?q=hello"
         );
 
-        // Clearing fallback URL restores /#/edit/<key> + golinks_pending_query behavior
+        // Clearing fallback URL restores /#/edit/<key> behavior
         let clear_resp = app
             .clone()
             .oneshot(
@@ -3522,14 +3305,6 @@ mod tests {
         assert_eq!(
             restored_miss.headers().get(header::LOCATION).unwrap(),
             "/#/edit/unknown"
-        );
-        assert!(
-            restored_miss
-                .headers()
-                .get_all(header::SET_COOKIE)
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .any(|c| c.starts_with("golinks_pending_query="))
         );
     }
 
@@ -4543,7 +4318,7 @@ mod tests {
             Some("/#/edit/docs")
         );
 
-        // Miss with params WITHOUT fallback -> /#/edit/unknown + pending query cookie.
+        // Miss with params WITHOUT fallback -> /#/edit/unknown.
         let miss_edit = app
             .clone()
             .oneshot(
@@ -4562,14 +4337,6 @@ mod tests {
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok()),
             Some("/#/edit/unknown")
-        );
-        assert!(
-            miss_edit
-                .headers()
-                .get_all(header::SET_COOKIE)
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .any(|c| c.starts_with("golinks_pending_query="))
         );
 
         // Configure fallbackSearchUrl

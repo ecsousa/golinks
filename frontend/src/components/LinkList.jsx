@@ -80,9 +80,22 @@ export default function LinkList({
   function handlePromptSubmit(e) {
     e.preventDefault();
     if (!promptLink) return;
-    const url = buildOpenSearchUrl(promptLink.key, paramValue);
+    const trimmed = paramValue.trim();
+    if (!trimmed) return;
+    const url = buildOpenSearchUrl(promptLink.key, trimmed);
     window.open(url, '_blank', 'noopener,noreferrer');
     setPromptLink(null);
+  }
+
+  function buildEditRoute(key, target) {
+    const base = `/edit/${encodeURIComponent(key)}`;
+    const hasDuplicateKey =
+      Array.isArray(links) &&
+      links.filter((item) => item?.key === key).length > 1;
+    if (hasDuplicateKey || target.includes('%s')) {
+      return `${base}?target=${encodeURIComponent(target)}`;
+    }
+    return base;
   }
 
   return (
@@ -198,14 +211,14 @@ export default function LinkList({
                 key={`${key}\0${target}`}
                 className="link-item"
                 onClick={() =>
-                  navigate(`/edit/${encodeURIComponent(key)}`, {
+                  navigate(buildEditRoute(key, target), {
                     state: { editTarget: target },
                   })
                 }
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
-                    navigate(`/edit/${encodeURIComponent(key)}`, {
+                    navigate(buildEditRoute(key, target), {
                       state: { editTarget: target },
                     });
                   }
@@ -262,6 +275,7 @@ export default function LinkList({
                   id="param-input"
                   type="text"
                   placeholder="Enter value for %s"
+                  required
                   autoFocus
                   value={paramValue}
                   onChange={(e) => setParamValue(e.target.value)}
@@ -275,7 +289,11 @@ export default function LinkList({
                 >
                   Cancel
                 </button>
-                <button type="submit" className="btn btn-primary">
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={!paramValue.trim()}
+                >
                   Go
                 </button>
               </div>
