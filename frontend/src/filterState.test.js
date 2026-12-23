@@ -10,25 +10,25 @@ import {
 
 describe('hasMixedTagging', () => {
   it('returns true when both tagged and untagged links exist', () => {
-    const links = {
-      docs: { target: 'https://example.com/docs', tags: ['work'] },
-      notes: { target: 'https://example.com/notes', tags: [] },
-    };
+    const links = [
+      { key: 'docs', target: 'https://example.com/docs', tags: ['work'] },
+      { key: 'docs', target: 'https://example.com/docs?q=%s', tags: [] },
+    ];
     assert.equal(hasMixedTagging(links), true);
   });
 
   it('returns false when all links are tagged, all untagged, or empty', () => {
-    assert.equal(hasMixedTagging({}), false);
+    assert.equal(hasMixedTagging([]), false);
     assert.equal(
-      hasMixedTagging({
-        docs: { target: 'https://example.com/docs', tags: ['work'] },
-      }),
+      hasMixedTagging([
+        { key: 'docs', target: 'https://example.com/docs', tags: ['work'] },
+      ]),
       false
     );
     assert.equal(
-      hasMixedTagging({
-        notes: { target: 'https://example.com/notes' },
-      }),
+      hasMixedTagging([
+        { key: 'notes', target: 'https://example.com/notes' },
+      ]),
       false
     );
   });
@@ -41,10 +41,10 @@ describe('reconcileFilters', () => {
       selectedTags: ['work'],
       uncategorizedSelected: true,
     };
-    const links = {
-      docs: { target: 'https://example.com/docs', tags: ['work'] },
-      notes: { target: 'https://example.com/notes', tags: [] },
-    };
+    const links = [
+      { key: 'docs', target: 'https://example.com/docs', tags: ['work'] },
+      { key: 'notes', target: 'https://example.com/notes', tags: [] },
+    ];
     const result = reconcileFilters(filters, links, ['work', 'personal']);
     assert.equal(result, filters);
   });
@@ -55,9 +55,9 @@ describe('reconcileFilters', () => {
       selectedTags: ['work', 'pruned'],
       uncategorizedSelected: false,
     };
-    const links = {
-      docs: { target: 'https://example.com/docs', tags: ['work'] },
-    };
+    const links = [
+      { key: 'docs', target: 'https://example.com/docs', tags: ['work'] },
+    ];
     const result = reconcileFilters(filters, links, ['work']);
     assert.deepEqual(result, {
       query: 'ex',
@@ -72,9 +72,9 @@ describe('reconcileFilters', () => {
       selectedTags: ['work'],
       uncategorizedSelected: true,
     };
-    const links = {
-      docs: { target: 'https://example.com/docs', tags: ['work'] },
-    };
+    const links = [
+      { key: 'docs', target: 'https://example.com/docs', tags: ['work'] },
+    ];
     const result = reconcileFilters(filters, links, ['work']);
     assert.deepEqual(result, {
       query: 'doc',

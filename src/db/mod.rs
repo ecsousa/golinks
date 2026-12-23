@@ -3,7 +3,7 @@
 pub mod config;
 pub mod migrations;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 
@@ -58,18 +58,32 @@ pub struct User {
     pub user_secret: String,
 }
 
-/// Link entry with its target URL and sorted tags.
+/// Returns `true` when `target` contains a `%s` parameter placeholder.
+pub fn is_target_parametrized(target: &str) -> bool {
+    target.contains("%s")
+}
+
+/// Link entry with its keyword, target URL, and sorted tags.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LinkEntry {
+    pub key: String,
     pub target: String,
     pub tags: Vec<String>,
 }
 
-/// Complete per-user links map and sorted list of all tags belonging to the user.
+/// Complete per-user links list and sorted list of all tags belonging to the user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LinksPayload {
-    pub links: BTreeMap<String, LinkEntry>,
+    pub links: Vec<LinkEntry>,
     pub tags: Vec<String>,
+}
+
+/// Outcome of deleting a link for a user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteLinkResult {
+    Deleted(LinksPayload),
+    NotFound,
+    Ambiguous,
 }
 
 /// Per-user configuration persisted in `user_config`.
@@ -497,13 +511,14 @@ impl Database {
         })
     }
 
-    /// Lists all links and tags belonging to `user_id`, ordered alphabetically.
+    /// Lists all links and tags belonging to `user_id`, ordered alphabetically
+    /// (non-parametrized before parametrized for matching keywords).
     pub async fn list_links(&self, user_id: i32) -> Result<LinksPayload, DbError> {
         let (link_rows, link_tag_rows, all_tags) = match &self.backend {
             Backend::Sqlite(pool) => {
                 let link_rows = sqlx::query_as::<_, (i32, String, String)>(
                     "SELECT link_id, link_keyword, link_target FROM links \
-                     WHERE user_id = ? ORDER BY link_keyword ASC",
+                     WHERE user_id = ? ORDER BY link_keyword ASC, is_parametrized ASC",
                 )
                 .bind(user_id)
                 .fetch_all(pool)
@@ -532,7 +547,7 @@ impl Database {
             Backend::Postgres(pool) => {
                 let link_rows = sqlx::query_as::<_, (i32, String, String)>(
                     "SELECT link_id, link_keyword, link_target FROM links \
-                     WHERE user_id = $1 ORDER BY link_keyword ASC",
+                     WHERE user_id = $1 ORDER BY link_keyword ASC, is_parametrized ASC",
                 )
                 .bind(user_id)
                 .fetch_all(pool)
@@ -567,9 +582,9 @@ impl Database {
 
         let links = link_rows
             .into_iter()
-            .map(|(link_id, keyword, target)| {
+            .map(|(link_id, key, target)| {
                 let tags = tags_by_link_id.remove(&link_id).unwrap_or_default();
-                (keyword, LinkEntry { target, tags })
+                LinkEntry { key, target, tags }
             })
             .collect();
 
@@ -579,28 +594,33 @@ impl Database {
         })
     }
 
-    /// Looks up a single link target for `user_id` and `keyword`.
+    /// Looks up a single link target for `user_id`, `keyword`, and `is_parametrized`.
     pub async fn get_link_target(
         &self,
         user_id: i32,
         keyword: &str,
+        is_parametrized: bool,
     ) -> Result<Option<String>, DbError> {
         let target = match &self.backend {
             Backend::Sqlite(pool) => {
                 sqlx::query_scalar::<_, String>(
-                    "SELECT link_target FROM links WHERE user_id = ? AND link_keyword = ?",
+                    "SELECT link_target FROM links \
+                     WHERE user_id = ? AND link_keyword = ? AND is_parametrized = ?",
                 )
                 .bind(user_id)
                 .bind(keyword)
+                .bind(is_parametrized)
                 .fetch_optional(pool)
                 .await?
             }
             Backend::Postgres(pool) => {
                 sqlx::query_scalar::<_, String>(
-                    "SELECT link_target FROM links WHERE user_id = $1 AND link_keyword = $2",
+                    "SELECT link_target FROM links \
+                     WHERE user_id = $1 AND link_keyword = $2 AND is_parametrized = $3",
                 )
                 .bind(user_id)
                 .bind(keyword)
+                .bind(is_parametrized)
                 .fetch_optional(pool)
                 .await?
             }
@@ -610,37 +630,51 @@ impl Database {
 
     /// Atomically creates, updates, or renames a link and replaces its tags for `user_id`,
     /// auto-deleting any tags no longer referenced by any link of `user_id`.
+    /// `is_parametrized` is derived automatically from whether `target` contains `%s`.
     pub async fn save_link(
         &self,
         user_id: i32,
         original_key: Option<&str>,
+        original_target: Option<&str>,
         key: &str,
         target: &str,
         tags: &[String],
     ) -> Result<LinksPayload, DbError> {
+        let is_parametrized = is_target_parametrized(target);
+        let orig_is_parametrized = original_target
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(is_target_parametrized)
+            .unwrap_or(is_parametrized);
         let rename_from = original_key
             .map(str::trim)
-            .filter(|orig| !orig.is_empty() && *orig != key);
+            .filter(|orig| !orig.is_empty() && (*orig != key || orig_is_parametrized != is_parametrized));
 
         match &self.backend {
             Backend::Sqlite(pool) => {
                 let mut tx = pool.begin().await?;
                 if let Some(orig) = rename_from {
-                    sqlx::query("DELETE FROM links WHERE user_id = ? AND link_keyword = ?")
-                        .bind(user_id)
-                        .bind(orig)
-                        .execute(&mut *tx)
-                        .await?;
+                    sqlx::query(
+                        "DELETE FROM links \
+                         WHERE user_id = ? AND link_keyword = ? AND is_parametrized = ?",
+                    )
+                    .bind(user_id)
+                    .bind(orig)
+                    .bind(orig_is_parametrized)
+                    .execute(&mut *tx)
+                    .await?;
                 }
                 let link_id: i32 = sqlx::query_scalar(
-                    "INSERT INTO links (user_id, link_keyword, link_target) VALUES (?, ?, ?) \
-                     ON CONFLICT (user_id, link_keyword) \
+                    "INSERT INTO links (user_id, link_keyword, link_target, is_parametrized) \
+                     VALUES (?, ?, ?, ?) \
+                     ON CONFLICT (user_id, link_keyword, is_parametrized) \
                      DO UPDATE SET link_target = EXCLUDED.link_target, updated_on = CURRENT_TIMESTAMP \
                      RETURNING link_id",
                 )
                 .bind(user_id)
                 .bind(key)
                 .bind(target)
+                .bind(is_parametrized)
                 .fetch_one(&mut *tx)
                 .await?;
 
@@ -708,21 +742,27 @@ impl Database {
             Backend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
                 if let Some(orig) = rename_from {
-                    sqlx::query("DELETE FROM links WHERE user_id = $1 AND link_keyword = $2")
-                        .bind(user_id)
-                        .bind(orig)
-                        .execute(&mut *tx)
-                        .await?;
+                    sqlx::query(
+                        "DELETE FROM links \
+                         WHERE user_id = $1 AND link_keyword = $2 AND is_parametrized = $3",
+                    )
+                    .bind(user_id)
+                    .bind(orig)
+                    .bind(orig_is_parametrized)
+                    .execute(&mut *tx)
+                    .await?;
                 }
                 let link_id: i32 = sqlx::query_scalar(
-                    "INSERT INTO links (user_id, link_keyword, link_target) VALUES ($1, $2, $3) \
-                     ON CONFLICT (user_id, link_keyword) \
+                    "INSERT INTO links (user_id, link_keyword, link_target, is_parametrized) \
+                     VALUES ($1, $2, $3, $4) \
+                     ON CONFLICT (user_id, link_keyword, is_parametrized) \
                      DO UPDATE SET link_target = EXCLUDED.link_target, updated_on = CURRENT_TIMESTAMP \
                      RETURNING link_id",
                 )
                 .bind(user_id)
                 .bind(key)
                 .bind(target)
+                .bind(is_parametrized)
                 .fetch_one(&mut *tx)
                 .await?;
 
@@ -792,23 +832,51 @@ impl Database {
         self.list_links(user_id).await
     }
 
-    /// Deletes a link for `user_id` by `keyword` and prunes any newly unused tags for `user_id`,
-    /// returning `None` if no row was deleted.
+    /// Deletes a link for `user_id` by `keyword` (and optional `target` to disambiguate
+    /// parametrized vs non-parametrized variants) and prunes any newly unused tags for `user_id`.
     pub async fn delete_link(
         &self,
         user_id: i32,
         keyword: &str,
-    ) -> Result<Option<LinksPayload>, DbError> {
+        target: Option<&str>,
+    ) -> Result<DeleteLinkResult, DbError> {
+        let target_is_parametrized = target
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(is_target_parametrized);
+
         let rows_affected = match &self.backend {
             Backend::Sqlite(pool) => {
                 let mut tx = pool.begin().await?;
-                let affected =
+                let affected = if let Some(is_param) = target_is_parametrized {
+                    sqlx::query(
+                        "DELETE FROM links \
+                         WHERE user_id = ? AND link_keyword = ? AND is_parametrized = ?",
+                    )
+                    .bind(user_id)
+                    .bind(keyword)
+                    .bind(is_param)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected()
+                } else {
+                    let count: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM links WHERE user_id = ? AND link_keyword = ?",
+                    )
+                    .bind(user_id)
+                    .bind(keyword)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if count > 1 {
+                        return Ok(DeleteLinkResult::Ambiguous);
+                    }
                     sqlx::query("DELETE FROM links WHERE user_id = ? AND link_keyword = ?")
                         .bind(user_id)
                         .bind(keyword)
                         .execute(&mut *tx)
                         .await?
-                        .rows_affected();
+                        .rows_affected()
+                };
                 if affected > 0 {
                     sqlx::query(
                         "DELETE FROM tags \
@@ -824,13 +892,35 @@ impl Database {
             }
             Backend::Postgres(pool) => {
                 let mut tx = pool.begin().await?;
-                let affected =
+                let affected = if let Some(is_param) = target_is_parametrized {
+                    sqlx::query(
+                        "DELETE FROM links \
+                         WHERE user_id = $1 AND link_keyword = $2 AND is_parametrized = $3",
+                    )
+                    .bind(user_id)
+                    .bind(keyword)
+                    .bind(is_param)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected()
+                } else {
+                    let count: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM links WHERE user_id = $1 AND link_keyword = $2",
+                    )
+                    .bind(user_id)
+                    .bind(keyword)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if count > 1 {
+                        return Ok(DeleteLinkResult::Ambiguous);
+                    }
                     sqlx::query("DELETE FROM links WHERE user_id = $1 AND link_keyword = $2")
                         .bind(user_id)
                         .bind(keyword)
                         .execute(&mut *tx)
                         .await?
-                        .rows_affected();
+                        .rows_affected()
+                };
                 if affected > 0 {
                     sqlx::query(
                         "DELETE FROM tags \
@@ -847,10 +937,10 @@ impl Database {
         };
 
         if rows_affected == 0 {
-            return Ok(None);
+            return Ok(DeleteLinkResult::NotFound);
         }
 
-        Ok(Some(self.list_links(user_id).await?))
+        Ok(DeleteLinkResult::Deleted(self.list_links(user_id).await?))
     }
 
     /// Returns up to `limit` candidate `(link_keyword, link_target)` pairs for `user_id`
@@ -1054,7 +1144,6 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     use crate::auth::derive_auth_token;
 
@@ -1238,94 +1327,205 @@ mod tests {
         let uid = user.user_id;
 
         let payload = db
-            .save_link(uid, None, "docs", "https://docs.example.com", &[])
+            .save_link(uid, None, None, "docs", "https://docs.example.com", &[])
             .await
             .expect("insert docs");
         assert_eq!(
             payload,
             LinksPayload {
-                links: BTreeMap::from([(
-                    "docs".to_string(),
-                    LinkEntry {
-                        target: "https://docs.example.com".to_string(),
-                        tags: vec![],
-                    },
-                )]),
+                links: vec![LinkEntry {
+                    key: "docs".to_string(),
+                    target: "https://docs.example.com".to_string(),
+                    tags: vec![],
+                }],
                 tags: vec![],
             }
         );
 
         let payload = db
-            .save_link(uid, None, "gh", "https://github.com/%s", &[])
+            .save_link(uid, None, None, "gh", "https://github.com/%s", &[])
             .await
             .expect("insert gh");
         assert_eq!(
             payload.links,
-            BTreeMap::from([
-                (
-                    "docs".to_string(),
-                    LinkEntry {
-                        target: "https://docs.example.com".to_string(),
-                        tags: vec![],
-                    },
-                ),
-                (
-                    "gh".to_string(),
-                    LinkEntry {
-                        target: "https://github.com/%s".to_string(),
-                        tags: vec![],
-                    },
-                ),
-            ])
+            vec![
+                LinkEntry {
+                    key: "docs".to_string(),
+                    target: "https://docs.example.com".to_string(),
+                    tags: vec![],
+                },
+                LinkEntry {
+                    key: "gh".to_string(),
+                    target: "https://github.com/%s".to_string(),
+                    tags: vec![],
+                },
+            ]
         );
 
-        // Rename "gh" onto existing key "docs" atomically removes "gh" and overwrites "docs".
+        // Rename "gh" (parametrized) onto existing key "docs" (non-parametrized) atomically removes "gh" and overwrites "docs".
         let payload = db
-            .save_link(uid, Some("gh"), "docs", "https://new-docs.example.com", &[])
+            .save_link(
+                uid,
+                Some("gh"),
+                Some("https://github.com/%s"),
+                "docs",
+                "https://new-docs.example.com",
+                &[],
+            )
             .await
             .expect("rename gh onto docs");
         assert_eq!(
             payload.links,
-            BTreeMap::from([(
-                "docs".to_string(),
-                LinkEntry {
-                    target: "https://new-docs.example.com".to_string(),
-                    tags: vec![],
-                },
-            )])
+            vec![LinkEntry {
+                key: "docs".to_string(),
+                target: "https://new-docs.example.com".to_string(),
+                tags: vec![],
+            }]
         );
 
         assert_eq!(
-            db.get_link_target(uid, "docs")
+            db.get_link_target(uid, "docs", false)
                 .await
                 .expect("get docs target"),
             Some("https://new-docs.example.com".to_string())
         );
         assert_eq!(
-            db.get_link_target(uid, "gh").await.expect("get gh target"),
+            db.get_link_target(uid, "docs", true)
+                .await
+                .expect("get docs parametrized target"),
+            None
+        );
+        assert_eq!(
+            db.get_link_target(uid, "gh", true)
+                .await
+                .expect("get gh target"),
             None
         );
 
         assert_eq!(
-            db.delete_link(uid, "missing")
+            db.delete_link(uid, "missing", None)
                 .await
                 .expect("delete missing"),
-            None
+            DeleteLinkResult::NotFound
         );
 
         assert_eq!(
-            db.delete_link(uid, "docs").await.expect("delete docs"),
-            Some(LinksPayload {
-                links: BTreeMap::new(),
+            db.delete_link(uid, "docs", Some("https://new-docs.example.com"))
+                .await
+                .expect("delete docs"),
+            DeleteLinkResult::Deleted(LinksPayload {
+                links: vec![],
                 tags: vec![],
             })
         );
         assert_eq!(
             db.list_links(uid).await.expect("list empty"),
             LinksPayload {
-                links: BTreeMap::new(),
+                links: vec![],
                 tags: vec![],
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn allows_same_keyword_parametrized_and_non_parametrized_independently() {
+        let db = setup_memory_db().await;
+        let user = db
+            .sync_user("golinks", &derive_auth_token("dual-secret"))
+            .await
+            .expect("sync user");
+        let uid = user.user_id;
+
+        db.save_link(
+            uid,
+            None,
+            None,
+            "gh",
+            "https://github.com",
+            &["code".to_string()],
+        )
+        .await
+        .expect("insert static gh");
+
+        let payload = db
+            .save_link(
+                uid,
+                None,
+                None,
+                "gh",
+                "https://github.com/search?q=%s",
+                &["search".to_string()],
+            )
+            .await
+            .expect("insert parametrized gh");
+
+        assert_eq!(
+            payload.links,
+            vec![
+                LinkEntry {
+                    key: "gh".to_string(),
+                    target: "https://github.com".to_string(),
+                    tags: vec!["code".to_string()],
+                },
+                LinkEntry {
+                    key: "gh".to_string(),
+                    target: "https://github.com/search?q=%s".to_string(),
+                    tags: vec!["search".to_string()],
+                },
+            ]
+        );
+        assert_eq!(
+            db.get_link_target(uid, "gh", false).await.unwrap(),
+            Some("https://github.com".to_string())
+        );
+        assert_eq!(
+            db.get_link_target(uid, "gh", true).await.unwrap(),
+            Some("https://github.com/search?q=%s".to_string())
+        );
+
+        // Updating static gh does not touch parametrized gh.
+        let updated = db
+            .save_link(
+                uid,
+                Some("gh"),
+                Some("https://github.com"),
+                "gh",
+                "https://github.com/dashboard",
+                &["code".to_string()],
+            )
+            .await
+            .expect("update static gh");
+        assert_eq!(updated.links.len(), 2);
+        assert_eq!(
+            db.get_link_target(uid, "gh", false).await.unwrap(),
+            Some("https://github.com/dashboard".to_string())
+        );
+        assert_eq!(
+            db.get_link_target(uid, "gh", true).await.unwrap(),
+            Some("https://github.com/search?q=%s".to_string())
+        );
+
+        // Deleting without target is ambiguous when both variants exist.
+        assert_eq!(
+            db.delete_link(uid, "gh", None).await.unwrap(),
+            DeleteLinkResult::Ambiguous
+        );
+
+        // Deleting static gh leaves parametrized gh intact and prunes unused "code" tag.
+        let after_del = db
+            .delete_link(uid, "gh", Some("https://github.com/dashboard"))
+            .await
+            .unwrap();
+        assert_eq!(
+            after_del,
+            DeleteLinkResult::Deleted(LinksPayload {
+                links: vec![LinkEntry {
+                    key: "gh".to_string(),
+                    target: "https://github.com/search?q=%s".to_string(),
+                    tags: vec!["search".to_string()],
+                }],
+                tags: vec!["search".to_string()],
+            })
         );
     }
 
@@ -1342,18 +1542,20 @@ mod tests {
             .save_link(
                 uid,
                 None,
+                None,
                 "docs",
                 "https://docs.example.com",
                 &["work".to_string(), "docs".to_string()],
             )
             .await
             .expect("insert docs with tags");
-        assert_eq!(p1.links["docs"].tags, vec!["docs", "work"]);
+        assert_eq!(p1.links[0].tags, vec!["docs", "work"]);
         assert_eq!(p1.tags, vec!["docs", "work"]);
 
         let p2 = db
             .save_link(
                 uid,
+                None,
                 None,
                 "gh",
                 "https://github.com/%s",
@@ -1361,7 +1563,7 @@ mod tests {
             )
             .await
             .expect("insert gh with tags");
-        assert_eq!(p2.links["gh"].tags, vec!["tools", "work"]);
+        assert_eq!(p2.links[1].tags, vec!["tools", "work"]);
         assert_eq!(p2.tags, vec!["docs", "tools", "work"]);
 
         // Removing "docs" tag from "docs" link auto-deletes unused "docs" tag.
@@ -1369,13 +1571,14 @@ mod tests {
             .save_link(
                 uid,
                 Some("docs"),
+                Some("https://docs.example.com"),
                 "docs",
                 "https://docs.example.com",
                 &["work".to_string()],
             )
             .await
             .expect("update docs tags");
-        assert_eq!(p3.links["docs"].tags, vec!["work"]);
+        assert_eq!(p3.links[0].tags, vec!["work"]);
         assert_eq!(p3.tags, vec!["tools", "work"]);
 
         // Renaming "gh" onto "docs" replaces tags and auto-deletes unused "tools" and "work".
@@ -1383,6 +1586,7 @@ mod tests {
             .save_link(
                 uid,
                 Some("gh"),
+                Some("https://github.com/%s"),
                 "docs",
                 "https://eng.example.com",
                 &["eng".to_string()],
@@ -1390,15 +1594,17 @@ mod tests {
             .await
             .expect("rename gh onto docs with new tag");
         assert_eq!(p4.links.len(), 1);
-        assert_eq!(p4.links["docs"].tags, vec!["eng"]);
+        assert_eq!(p4.links[0].tags, vec!["eng"]);
         assert_eq!(p4.tags, vec!["eng"]);
 
         // Deleting the last link auto-deletes "eng".
-        let p5 = db
-            .delete_link(uid, "docs")
+        let DeleteLinkResult::Deleted(p5) = db
+            .delete_link(uid, "docs", Some("https://eng.example.com"))
             .await
             .expect("delete docs")
-            .expect("deleted");
+        else {
+            panic!("expected deleted");
+        };
         assert!(p5.links.is_empty());
         assert!(p5.tags.is_empty());
     }
@@ -1419,6 +1625,7 @@ mod tests {
         db.save_link(
             alice.user_id,
             None,
+            None,
             "docs",
             "https://alice.example.com/docs",
             &["work".to_string(), "shared".to_string()],
@@ -1427,6 +1634,7 @@ mod tests {
         .expect("insert alice docs");
         db.save_link(
             bob.user_id,
+            None,
             None,
             "docs",
             "https://bob.example.com/docs",
@@ -1438,38 +1646,34 @@ mod tests {
         assert_eq!(
             db.list_links(alice.user_id).await.expect("list alice"),
             LinksPayload {
-                links: BTreeMap::from([(
-                    "docs".to_string(),
-                    LinkEntry {
-                        target: "https://alice.example.com/docs".to_string(),
-                        tags: vec!["shared".to_string(), "work".to_string()],
-                    },
-                )]),
+                links: vec![LinkEntry {
+                    key: "docs".to_string(),
+                    target: "https://alice.example.com/docs".to_string(),
+                    tags: vec!["shared".to_string(), "work".to_string()],
+                }],
                 tags: vec!["shared".to_string(), "work".to_string()],
             }
         );
         assert_eq!(
             db.list_links(bob.user_id).await.expect("list bob"),
             LinksPayload {
-                links: BTreeMap::from([(
-                    "docs".to_string(),
-                    LinkEntry {
-                        target: "https://bob.example.com/docs".to_string(),
-                        tags: vec!["shared".to_string(), "work".to_string()],
-                    },
-                )]),
+                links: vec![LinkEntry {
+                    key: "docs".to_string(),
+                    target: "https://bob.example.com/docs".to_string(),
+                    tags: vec!["shared".to_string(), "work".to_string()],
+                }],
                 tags: vec!["shared".to_string(), "work".to_string()],
             }
         );
 
         assert_eq!(
-            db.get_link_target(alice.user_id, "docs")
+            db.get_link_target(alice.user_id, "docs", false)
                 .await
                 .expect("get alice docs"),
             Some("https://alice.example.com/docs".to_string())
         );
         assert_eq!(
-            db.get_link_target(bob.user_id, "docs")
+            db.get_link_target(bob.user_id, "docs", false)
                 .await
                 .expect("get bob docs"),
             Some("https://bob.example.com/docs".to_string())
@@ -1479,6 +1683,7 @@ mod tests {
         db.save_link(
             alice.user_id,
             Some("docs"),
+            Some("https://alice.example.com/docs"),
             "notes",
             "https://alice.example.com/notes",
             &[],
@@ -1493,13 +1698,11 @@ mod tests {
         assert_eq!(
             alice_after,
             LinksPayload {
-                links: BTreeMap::from([(
-                    "notes".to_string(),
-                    LinkEntry {
-                        target: "https://alice.example.com/notes".to_string(),
-                        tags: vec![],
-                    },
-                )]),
+                links: vec![LinkEntry {
+                    key: "notes".to_string(),
+                    target: "https://alice.example.com/notes".to_string(),
+                    tags: vec![],
+                }],
                 tags: vec![],
             }
         );
@@ -1510,35 +1713,33 @@ mod tests {
         assert_eq!(
             bob_after,
             LinksPayload {
-                links: BTreeMap::from([(
-                    "docs".to_string(),
-                    LinkEntry {
-                        target: "https://bob.example.com/docs".to_string(),
-                        tags: vec!["shared".to_string(), "work".to_string()],
-                    },
-                )]),
+                links: vec![LinkEntry {
+                    key: "docs".to_string(),
+                    target: "https://bob.example.com/docs".to_string(),
+                    tags: vec!["shared".to_string(), "work".to_string()],
+                }],
                 tags: vec!["shared".to_string(), "work".to_string()],
             }
         );
 
         // Alice deletes her link; Bob's link and tags must still be untouched.
         assert_eq!(
-            db.delete_link(alice.user_id, "notes")
+            db.delete_link(alice.user_id, "notes", None)
                 .await
                 .expect("delete alice notes"),
-            Some(LinksPayload {
-                links: BTreeMap::new(),
+            DeleteLinkResult::Deleted(LinksPayload {
+                links: vec![],
                 tags: vec![],
             })
         );
         assert_eq!(
-            db.delete_link(alice.user_id, "docs")
+            db.delete_link(alice.user_id, "docs", None)
                 .await
                 .expect("delete alice missing docs"),
-            None
+            DeleteLinkResult::NotFound
         );
         assert_eq!(
-            db.get_link_target(bob.user_id, "docs")
+            db.get_link_target(bob.user_id, "docs", false)
                 .await
                 .expect("bob docs still present"),
             Some("https://bob.example.com/docs".to_string())
@@ -1555,6 +1756,7 @@ mod tests {
 
         db.save_link(
             user.user_id,
+            None,
             None,
             "google",
             "https://example.com/google",
@@ -1573,6 +1775,7 @@ mod tests {
         db.save_link(
             user.user_id,
             Some("google"),
+            Some("https://example.com/google"),
             "search",
             "https://example.com/search",
             &[],
@@ -1593,7 +1796,7 @@ mod tests {
         assert!(new_candidates.iter().any(|(k, _)| k == "search"));
 
         // Delete search; ON DELETE CASCADE must clear link_grams.
-        db.delete_link(user.user_id, "search")
+        db.delete_link(user.user_id, "search", None)
             .await
             .expect("delete search");
         let after_delete = db
@@ -1618,6 +1821,7 @@ mod tests {
         db.save_link(
             alice.user_id,
             None,
+            None,
             "google",
             "https://alice.example.com/google",
             &[],
@@ -1626,6 +1830,7 @@ mod tests {
         .expect("save alice google");
         db.save_link(
             bob.user_id,
+            None,
             None,
             "notes",
             "https://bob.example.com/notes",
@@ -1771,6 +1976,7 @@ mod tests {
             .save_link(
                 user.user_id,
                 None,
+                None,
                 "docs",
                 "https://docs.example.com",
                 &["work".to_string()],
@@ -1778,8 +1984,9 @@ mod tests {
             .await
             .expect("save postgres link");
         assert_eq!(
-            payload.links.get("docs"),
+            payload.links.iter().find(|e| e.key == "docs"),
             Some(&LinkEntry {
+                key: "docs".to_string(),
                 target: "https://docs.example.com".to_string(),
                 tags: vec!["work".to_string()],
             })
@@ -1787,18 +1994,20 @@ mod tests {
         assert_eq!(payload.tags, vec!["work".to_string()]);
 
         assert_eq!(
-            db.get_link_target(user.user_id, "docs")
+            db.get_link_target(user.user_id, "docs", false)
                 .await
                 .expect("get postgres link target"),
             Some("https://docs.example.com".to_string())
         );
 
-        let remaining = db
-            .delete_link(user.user_id, "docs")
+        let DeleteLinkResult::Deleted(remaining) = db
+            .delete_link(user.user_id, "docs", Some("https://docs.example.com"))
             .await
             .expect("delete postgres link")
-            .expect("deleted row");
-        assert!(!remaining.links.contains_key("docs"));
+        else {
+            panic!("expected deleted row");
+        };
+        assert!(!remaining.links.iter().any(|e| e.key == "docs"));
         assert!(remaining.tags.is_empty());
     }
 

@@ -28,10 +28,19 @@ export default function LinkList({
   }
 
   const entries = useMemo(() => {
-    const sorted = Object.entries(links).sort(([a], [b]) => a.localeCompare(b));
+    const items = Array.isArray(links) ? [...links] : [];
+    items.sort((a, b) => {
+      const keyCmp = (a.key || '').localeCompare(b.key || '');
+      if (keyCmp !== 0) return keyCmp;
+      return (
+        Number((a.target || '').includes('%s')) -
+        Number((b.target || '').includes('%s'))
+      );
+    });
     const q = query.trim().toLowerCase();
     const hasTagFilter = selectedTags.length > 0 || uncategorizedSelected;
-    return sorted.filter(([key, entry]) => {
+    return items.filter((entry) => {
+      const key = entry?.key || '';
       const target = entry?.target || '';
       const linkTags = Array.isArray(entry?.tags) ? entry.tags : [];
       if (q && !key.toLowerCase().includes(q) && !target.toLowerCase().includes(q)) {
@@ -81,7 +90,7 @@ export default function LinkList({
       <header className="page-header">
         <div>
           <h1>Golinks</h1>
-          <p className="muted">{Object.keys(links).length} links configured</p>
+          <p className="muted">{links.length} links configured</p>
         </div>
         <div className="header-actions">
           <button
@@ -169,7 +178,7 @@ export default function LinkList({
 
       {entries.length === 0 ? (
         <div className="empty-state card">
-          {Object.keys(links).length === 0 ? (
+          {links.length === 0 ? (
             <p className="muted">No links yet. Click &ldquo;New&rdquo; to create your first link.</p>
           ) : (
             <p className="muted">
@@ -180,18 +189,25 @@ export default function LinkList({
         </div>
       ) : (
         <ul className="link-list">
-          {entries.map(([key, entry]) => {
+          {entries.map((entry) => {
+            const key = entry?.key || '';
             const target = entry?.target || '';
             const linkTags = Array.isArray(entry?.tags) ? entry.tags : [];
             return (
               <li
-                key={key}
+                key={`${key}\0${target}`}
                 className="link-item"
-                onClick={() => navigate(`/edit/${encodeURIComponent(key)}`)}
+                onClick={() =>
+                  navigate(`/edit/${encodeURIComponent(key)}`, {
+                    state: { editTarget: target },
+                  })
+                }
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
-                    navigate(`/edit/${encodeURIComponent(key)}`);
+                    navigate(`/edit/${encodeURIComponent(key)}`, {
+                      state: { editTarget: target },
+                    });
                   }
                 }}
                 role="button"

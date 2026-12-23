@@ -23,9 +23,10 @@ CREATE TABLE IF NOT EXISTS golinks.links (
     user_id INTEGER NOT NULL REFERENCES golinks.users(user_id) ON DELETE CASCADE,
     link_keyword VARCHAR(32) NOT NULL,
     link_target VARCHAR(512) NOT NULL,
+    is_parametrized BOOLEAN NOT NULL,
     created_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT uq_links_user_keyword UNIQUE (user_id, link_keyword)
+    CONSTRAINT uq_links_user_keyword_parametrized UNIQUE (user_id, link_keyword, is_parametrized)
 );
 
 CREATE TABLE IF NOT EXISTS golinks.tags (

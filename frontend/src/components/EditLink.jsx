@@ -85,10 +85,35 @@ export default function EditLink({
   const optionRefs = useRef([]);
 
   const routeKeyword = rawParam ? decodeURIComponent(rawParam) : '';
-  const isExisting = Boolean(
-    routeKeyword && Object.prototype.hasOwnProperty.call(links, routeKeyword)
-  );
-  const existingEntry = isExisting ? links[routeKeyword] : null;
+  const editTarget =
+    typeof location.state?.editTarget === 'string'
+      ? location.state.editTarget
+      : null;
+
+  const [missContext, setMissContext] = useState(() => {
+    if (editTarget || !routeKeyword) return null;
+    return (
+      readMissContextFromCookie(routeKeyword) ||
+      readMissContextFromState(location.state, routeKeyword)
+    );
+  });
+  const lastConsumedKeyRef = useRef(`${routeKeyword}\0${editTarget || ''}`);
+  const fromMiss = Boolean(missContext);
+  const pendingRestRaw = missContext?.rest || '';
+
+  const existingEntry = useMemo(() => {
+    if (!routeKeyword || fromMiss) return null;
+    const list = Array.isArray(links) ? links : [];
+    if (editTarget !== null) {
+      return (
+        list.find(
+          (item) => item.key === routeKeyword && item.target === editTarget
+        ) || null
+      );
+    }
+    return list.find((item) => item.key === routeKeyword) || null;
+  }, [links, routeKeyword, editTarget, fromMiss]);
+  const isExisting = Boolean(existingEntry);
 
   const [keyInput, setKeyInput] = useState(routeKeyword);
   const [targetInput, setTargetInput] = useState(existingEntry?.target || '');
@@ -101,16 +126,6 @@ export default function EditLink({
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [suggestions, setSuggestions] = useState([]);
-  const [missContext, setMissContext] = useState(() => {
-    if (isExisting || !routeKeyword) return null;
-    return (
-      readMissContextFromCookie(routeKeyword) ||
-      readMissContextFromState(location.state, routeKeyword)
-    );
-  });
-  const lastConsumedKeyRef = useRef(routeKeyword);
-  const fromMiss = Boolean(missContext);
-  const pendingRestRaw = missContext?.rest || '';
 
   const tagSuggestions = useMemo(
     () => filterTagSuggestions(tagInput, allTags, tags),
@@ -143,22 +158,23 @@ export default function EditLink({
   }, [showTagSuggestions, safeActiveIndex]);
 
   useEffect(() => {
+    const navKey = `${routeKeyword}\0${editTarget || ''}`;
     let nextCtx = missContext;
-    if (lastConsumedKeyRef.current !== routeKeyword) {
-      lastConsumedKeyRef.current = routeKeyword;
+    if (lastConsumedKeyRef.current !== navKey) {
+      lastConsumedKeyRef.current = navKey;
       nextCtx =
-        !isExisting && routeKeyword
+        !editTarget && routeKeyword
           ? readMissContextFromCookie(routeKeyword) ||
             readMissContextFromState(location.state, routeKeyword)
           : null;
       setMissContext(nextCtx);
-    } else if (isExisting || !routeKeyword) {
+    } else if (editTarget || !routeKeyword) {
       nextCtx = null;
       setMissContext(null);
     }
     clearPendingQueryCookie();
 
-    if (!isExisting && routeKeyword && nextCtx) {
+    if (!editTarget && routeKeyword && nextCtx) {
       const existingStateCtx = readMissContextFromState(
         location.state,
         routeKeyword
@@ -179,7 +195,7 @@ export default function EditLink({
     }
   }, [
     routeKeyword,
-    isExisting,
+    editTarget,
     missContext,
     location.pathname,
     location.state,
@@ -304,7 +320,8 @@ export default function EditLink({
     setBusy(true);
     try {
       const updated = await saveLink({
-        originalKey: isExisting ? routeKeyword : undefined,
+        originalKey: isExisting ? existingEntry.key : undefined,
+        originalTarget: isExisting ? existingEntry.target : undefined,
         key: keyInput.trim(),
         target: targetInput.trim(),
         tags: finalTags,
@@ -326,7 +343,7 @@ export default function EditLink({
     setError('');
     setBusy(true);
     try {
-      const updated = await deleteLink(routeKeyword);
+      const updated = await deleteLink(existingEntry.key, existingEntry.target);
       onDataUpdated(updated);
       navigate('/', { replace: true });
     } catch (err) {
@@ -352,7 +369,7 @@ export default function EditLink({
           <div className="suggestions-list">
             {suggestions.map((item) => (
               <button
-                key={item.key}
+                key={`${item.key}\0${item.target}`}
                 type="button"
                 className="suggestion-item"
                 onClick={() => handleSuggestionClick(item.key)}

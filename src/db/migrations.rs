@@ -304,7 +304,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].get::<String, _>("version").trim(), "v0000007");
+        assert_eq!(rows[0].get::<String, _>("version").trim(), "v0000008");
         assert!(rows[0].get::<bool, _>("success"));
 
         for table in [
@@ -410,20 +410,20 @@ mod tests {
             full_schema: base.full_schema,
             migrations: &[
                 (
-                    "v0000008",
+                    "v0000009",
                     "CREATE TABLE audit_log (id INTEGER PRIMARY KEY, note TEXT NOT NULL);",
                 ),
                 (
-                    "v0000009",
+                    "v0000010",
                     "ALTER TABLE audit_log ADD COLUMN created_by TEXT NOT NULL DEFAULT 'system';",
                 ),
             ],
-            latest_version: "v0000009",
+            latest_version: "v0000010",
         };
 
         run_sqlite_migrations(pool, &synthetic_spec).await.unwrap();
 
-        // Verify v0000008 ran before v0000009 by using both the table and the added column.
+        // Verify v0000009 ran before v0000010 by using both the table and the added column.
         sqlx::query("INSERT INTO audit_log (note, created_by) VALUES (?, ?)")
             .bind("migrated")
             .bind("tester")
@@ -439,7 +439,7 @@ mod tests {
         .unwrap();
         assert_eq!(rows.len(), 3);
 
-        let expected = ["v0000007", "v0000008", "v0000009"];
+        let expected = ["v0000008", "v0000009", "v0000010"];
         for (row, exp_ver) in rows.iter().zip(expected.iter()) {
             assert_eq!(row.get::<String, _>("version").trim(), *exp_ver);
             assert!(row.get::<i64, _>("execution_time_ms") >= 0);
@@ -463,22 +463,22 @@ mod tests {
             full_schema: base.full_schema,
             migrations: &[
                 (
-                    "v0000008",
+                    "v0000009",
                     "CREATE TABLE should_rollback (id INTEGER PRIMARY KEY); THIS IS INVALID SQL;",
                 ),
                 (
-                    "v0000009",
+                    "v0000010",
                     "CREATE TABLE should_not_run (id INTEGER PRIMARY KEY);",
                 ),
             ],
-            latest_version: "v0000009",
+            latest_version: "v0000010",
         };
 
         let err = run_sqlite_migrations(pool, &failing_spec)
             .await
             .unwrap_err();
         assert!(
-            err.to_string().contains("v0000008"),
+            err.to_string().contains("v0000009"),
             "unexpected error: {err}"
         );
 
@@ -491,7 +491,7 @@ mod tests {
         assert_eq!(rolled_back_table, 0);
 
         let failed_row =
-            sqlx::query("SELECT success FROM schema_migration WHERE version = 'v0000008'")
+            sqlx::query("SELECT success FROM schema_migration WHERE version = 'v0000009'")
                 .fetch_one(pool)
                 .await
                 .unwrap();
@@ -502,20 +502,20 @@ mod tests {
             full_schema: base.full_schema,
             migrations: &[
                 (
-                    "v0000008",
+                    "v0000009",
                     "CREATE TABLE should_rollback (id INTEGER PRIMARY KEY);",
                 ),
                 (
-                    "v0000009",
+                    "v0000010",
                     "CREATE TABLE should_not_run (id INTEGER PRIMARY KEY);",
                 ),
             ],
-            latest_version: "v0000009",
+            latest_version: "v0000010",
         };
 
         let err2 = run_sqlite_migrations(pool, &fixed_spec).await.unwrap_err();
         assert!(
-            err2.to_string().contains("v0000008"),
+            err2.to_string().contains("v0000009"),
             "unexpected error: {err2}"
         );
 
@@ -613,6 +613,7 @@ mod tests {
                 "v0000005",
                 "v0000006",
                 "v0000007",
+                "v0000008",
             ]
         );
 
@@ -646,10 +647,123 @@ mod tests {
         .unwrap();
     }
 
+    #[tokio::test]
+    async fn upgrades_v0000007_sqlite_database_to_v0000008_detecting_parametrized_and_preserving_relations() {
+        let db = Database::connect(&DbConfig::Sqlite {
+            path: ":memory:".to_string(),
+        })
+        .await
+        .unwrap();
+        let pool = db.sqlite_pool();
+
+        sqlx::raw_sql(
+            "CREATE TABLE schema_migration (
+                version CHAR(8) PRIMARY KEY,
+                installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                execution_time_ms INTEGER,
+                success BOOLEAN NOT NULL DEFAULT 1
+            );
+            CREATE TABLE users (
+                user_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_name VARCHAR(255) NOT NULL UNIQUE,
+                user_secret VARCHAR(64) NOT NULL,
+                access_secret VARCHAR(64),
+                created_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE links (
+                link_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                link_keyword VARCHAR(32) NOT NULL,
+                link_target VARCHAR(512) NOT NULL,
+                created_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                CONSTRAINT uq_links_user_keyword UNIQUE (user_id, link_keyword)
+            );
+            CREATE TABLE tags (
+                tag_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                tag_name VARCHAR(32) NOT NULL,
+                created_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                CONSTRAINT uq_tags_user_name UNIQUE (user_id, tag_name)
+            );
+            CREATE TABLE link_tags (
+                link_id INTEGER NOT NULL REFERENCES links(link_id) ON DELETE CASCADE,
+                tag_id INTEGER NOT NULL REFERENCES tags(tag_id) ON DELETE CASCADE,
+                PRIMARY KEY (link_id, tag_id)
+            );
+            CREATE TABLE link_grams (
+                user_id INTEGER NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                link_id INTEGER NOT NULL REFERENCES links(link_id) ON DELETE CASCADE,
+                gram VARCHAR(2) NOT NULL,
+                PRIMARY KEY (link_id, gram)
+            );
+            INSERT INTO schema_migration (version, execution_time_ms, success) VALUES ('v0000007', 0, 1);
+            INSERT INTO users (user_name, user_secret) VALUES ('alice', 'secret');
+            INSERT INTO links (user_id, link_keyword, link_target) VALUES (1, 'docs', 'https://docs.example.com');
+            INSERT INTO links (user_id, link_keyword, link_target) VALUES (1, 'gh', 'https://github.com/search?q=%s');
+            INSERT INTO tags (user_id, tag_name) VALUES (1, 'work');
+            INSERT INTO link_tags (link_id, tag_id) VALUES (1, 1);
+            INSERT INTO link_grams (user_id, link_id, gram) VALUES (1, 1, 'do'), (1, 1, 'oc'), (1, 1, 'cs'), (1, 2, 'gh');",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        db.run_migrations().await.unwrap();
+
+        let rows: Vec<(String, String, bool)> = sqlx::query_as(
+            "SELECT link_keyword, link_target, is_parametrized FROM links ORDER BY link_keyword",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("docs".to_string(), "https://docs.example.com".to_string(), false),
+                ("gh".to_string(), "https://github.com/search?q=%s".to_string(), true),
+            ]
+        );
+
+        // Verify link_tags and link_grams survived table rebuild with PRAGMA foreign_keys = ON.
+        let tag_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM link_tags WHERE link_id = 1")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(tag_count, 1);
+
+        let gram_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM link_grams")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(gram_count, 4);
+
+        // Verify same keyword with opposite is_parametrized is now allowed.
+        sqlx::query(
+            "INSERT INTO links (user_id, link_keyword, link_target, is_parametrized) VALUES (1, 'gh', 'https://github.com', 0)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        // Duplicate (user_id, link_keyword, is_parametrized) must still fail.
+        let dup = sqlx::query(
+            "INSERT INTO links (user_id, link_keyword, link_target, is_parametrized) VALUES (1, 'gh', 'https://github.com/other', 0)",
+        )
+        .execute(pool)
+        .await;
+        assert!(dup.is_err());
+    }
+
     #[test]
     fn embedded_postgres_schema_contains_golinks_schema_and_tables() {
         let spec = embedded_postgres_spec();
-        assert_eq!(spec.latest_version, "v0000007");
+        assert_eq!(spec.latest_version, "v0000008");
+        assert!(spec.full_schema.contains("is_parametrized BOOLEAN NOT NULL"));
+        assert!(spec
+            .full_schema
+            .contains("UNIQUE (user_id, link_keyword, is_parametrized)"));
         assert!(spec
             .full_schema
             .contains("CREATE SCHEMA IF NOT EXISTS golinks"));

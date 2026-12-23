@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde::Serialize;
 
@@ -147,9 +147,13 @@ pub fn rank_autocomplete_keywords(
     }
     let q_len = q.chars().count();
 
+    let mut seen_keywords: HashSet<String> = HashSet::new();
     let mut scored: Vec<(f64, usize, String)> = Vec::new();
     for (key, _target) in candidates {
         let cand = key.to_lowercase();
+        if !seen_keywords.insert(cand.clone()) {
+            continue;
+        }
         let cand_len = cand.chars().count();
         let max_len = q_len.max(cand_len);
         let min_len = q_len.min(cand_len);
@@ -259,6 +263,7 @@ mod tests {
             ("dcos".into(), "https://example.com/dcos".into()),
             ("docs/api".into(), "https://example.com/docs-api".into()),
             ("docs".into(), "https://example.com/docs".into()),
+            ("docs".into(), "https://example.com/docs?q=%s".into()),
             ("api-docs".into(), "https://example.com/api-docs".into()),
             ("notes".into(), "https://example.com/notes".into()),
         ];

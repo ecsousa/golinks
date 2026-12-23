@@ -12,13 +12,13 @@ import Settings from './components/Settings.jsx';
 
 export default function App() {
   const [status, setStatus] = useState('loading'); // 'loading' | 'unauthenticated' | 'authenticated' | 'error'
-  const [links, setLinks] = useState({});
+  const [links, setLinks] = useState([]);
   const [tags, setTags] = useState([]);
   const [filters, setFilters] = useState(INITIAL_FILTER_STATE);
   const [loadError, setLoadError] = useState('');
 
   const handleDataUpdated = useCallback((data) => {
-    const nextLinks = data.links || {};
+    const nextLinks = Array.isArray(data.links) ? data.links : [];
     const nextTags = Array.isArray(data.tags) ? data.tags : [];
     setLinks(nextLinks);
     setTags(nextTags);

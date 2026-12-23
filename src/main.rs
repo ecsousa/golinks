@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::db::config::{AppConfig, AuthConfig, DbConfig};
-use crate::db::{Database, User};
+use crate::db::{Database, DeleteLinkResult, User};
 use crate::oidc::{OidcError, OidcService, build_clear_state_cookie, sanitize_next_path};
 
 const DEFAULT_FAVICON_ICO_BYTES: &[u8] = include_bytes!("../assets/favicon.ico");
@@ -161,6 +161,7 @@ struct LoginRequest {
 #[serde(rename_all = "camelCase")]
 struct SaveLinkRequest {
     original_key: Option<String>,
+    original_target: Option<String>,
     key: String,
     target: String,
     #[serde(default)]
@@ -170,6 +171,7 @@ struct SaveLinkRequest {
 #[derive(Deserialize)]
 struct DeleteLinkRequest {
     key: String,
+    target: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -929,6 +931,7 @@ async fn handle_save_link(
         .save_link(
             user.user_id,
             req.original_key.as_deref(),
+            req.original_target.as_deref(),
             &key,
             &target,
             &tags,
@@ -967,12 +970,20 @@ async fn handle_delete_link(
         return json_error(StatusCode::BAD_REQUEST, "Keyword must not be empty.");
     }
 
-    match state.db.delete_link(user.user_id, key).await {
-        Ok(Some(payload)) => {
+    match state
+        .db
+        .delete_link(user.user_id, key, req.target.as_deref())
+        .await
+    {
+        Ok(DeleteLinkResult::Deleted(payload)) => {
             let resp = (StatusCode::OK, Json(payload)).into_response();
             with_set_cookie(resp, refreshed_cookie)
         }
-        Ok(None) => json_error(StatusCode::NOT_FOUND, "Link not found."),
+        Ok(DeleteLinkResult::NotFound) => json_error(StatusCode::NOT_FOUND, "Link not found."),
+        Ok(DeleteLinkResult::Ambiguous) => json_error(
+            StatusCode::BAD_REQUEST,
+            "Multiple links exist for this keyword; specify target to delete.",
+        ),
         Err(err) => {
             eprintln!("Database error deleting link: {err}");
             json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
@@ -1067,7 +1078,12 @@ async fn resolve_and_redirect(
     decoded_rest: &str,
     rest_raw_for_cookie: &str,
 ) -> Response {
-    let template = match state.db.get_link_target(user.user_id, link_key).await {
+    let has_param = !decoded_rest.trim().is_empty();
+    let template = match state
+        .db
+        .get_link_target(user.user_id, link_key, has_param)
+        .await
+    {
         Ok(Some(t)) => t,
         Ok(None) => {
             let fallback_url = match state.db.get_user_config(user.user_id).await {
@@ -1122,32 +1138,12 @@ async fn resolve_and_redirect(
         }
     };
 
-    let (target, redirect_kind) = if !template.contains("%s") {
-        if !decoded_rest.trim().is_empty() {
-            let fallback_url = match state.db.get_user_config(user.user_id).await {
-                Ok(cfg) => cfg.fallback_search_url,
-                Err(err) => {
-                    eprintln!("Database error loading user config: {err}");
-                    return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error");
-                }
-            };
-            if let Some(fallback_template) = fallback_url {
-                (
-                    build_fallback_redirect_target(&fallback_template, decoded_full_input),
-                    RedirectKind::Fallback,
-                )
-            } else {
-                (template.clone(), RedirectKind::Golinks)
-            }
-        } else {
-            (template.clone(), RedirectKind::Golinks)
-        }
-    } else if decoded_rest.is_empty() {
-        (template.replace("%s", ""), RedirectKind::Golinks)
-    } else {
+    let (target, redirect_kind) = if has_param {
         let encoded_rest: String =
             form_urlencoded::byte_serialize(decoded_rest.as_bytes()).collect();
         (template.replace("%s", &encoded_rest), RedirectKind::Golinks)
+    } else {
+        (template.clone(), RedirectKind::Golinks)
     };
 
     if state.verbose {
@@ -1402,17 +1398,26 @@ mod tests {
         db.save_link(
             user.user_id,
             None,
+            None,
             "google",
             "https://www.google.com/search?q=%s",
             &[],
         )
         .await
         .unwrap();
-        db.save_link(user.user_id, None, "docs", "https://docs.example.com", &[])
-            .await
-            .unwrap();
         db.save_link(
             user.user_id,
+            None,
+            None,
+            "docs",
+            "https://docs.example.com",
+            &[],
+        )
+        .await
+        .unwrap();
+        db.save_link(
+            user.user_id,
+            None,
             None,
             "m",
             "https://www.google.com/maps/preview?authuser=%s",
@@ -1422,6 +1427,7 @@ mod tests {
         .unwrap();
         db.save_link(
             user.user_id,
+            None,
             None,
             "key1/subitem",
             "https://example.com/search?q=%s",
@@ -1601,22 +1607,22 @@ mod tests {
             ),
             (
                 "/g?q=key1/subitem",
-                Some("https://example.com/search?q="),
+                Some("/#/edit/key1%2Fsubitem"),
                 StatusCode::FOUND,
             ),
             (
                 "/g?q=google%20",
-                Some("https://www.google.com/search?q="),
+                Some("/#/edit/google"),
                 StatusCode::FOUND,
             ),
             (
                 "/g?q=docs%20extra",
-                Some("https://docs.example.com"),
+                Some("/#/edit/docs"),
                 StatusCode::FOUND,
             ),
             (
                 "/g?q=google",
-                Some("https://www.google.com/search?q="),
+                Some("/#/edit/google"),
                 StatusCode::FOUND,
             ),
             (
@@ -1696,11 +1702,16 @@ mod tests {
         assert_eq!(get_resp.status(), StatusCode::OK);
         let get_body: serde_json::Value =
             serde_json::from_str(&body_text(get_resp).await).unwrap();
-        assert_eq!(
-            get_body["links"]["docs"]["target"],
-            "https://docs.example.com"
-        );
-        assert_eq!(get_body["links"]["docs"]["tags"], json!([]));
+        let docs_entry = get_body["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["key"] == "docs")
+            .unwrap();
+        assert_eq!(docs_entry["target"], "https://docs.example.com");
+        assert_eq!(docs_entry["tags"], json!([]));
+        assert!(docs_entry.get("is_parametrized").is_none());
+        assert!(docs_entry.get("isParametrized").is_none());
         assert_eq!(get_body["tags"], json!([]));
 
         // saveLink (create)
@@ -1731,7 +1742,7 @@ mod tests {
                     .header(header::COOKIE, &cookie_hdr)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"originalKey":"gh","key":"github","target":"https://github.com/%s"}"#,
+                        r#"{"originalKey":"gh","originalTarget":"https://github.com/%s","key":"github","target":"https://github.com/%s"}"#,
                     ))
                     .unwrap(),
             )
@@ -1749,7 +1760,7 @@ mod tests {
                     .header(header::COOKIE, &cookie_hdr)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"originalKey":"github","key":"docs","target":"https://new-docs.example.com"}"#,
+                        r#"{"originalKey":"github","originalTarget":"https://github.com/%s","key":"docs","target":"https://new-docs.example.com"}"#,
                     ))
                     .unwrap(),
             )
@@ -1795,16 +1806,181 @@ mod tests {
         .await
         .unwrap();
         let payload = reopened.list_links(user_id).await.unwrap();
-        assert!(!payload.links.contains_key("gh"));
-        assert!(!payload.links.contains_key("github"));
-        assert!(!payload.links.contains_key("m"));
+        assert!(!payload.links.iter().any(|e| e.key == "gh"));
+        assert!(!payload.links.iter().any(|e| e.key == "github"));
+        assert!(!payload.links.iter().any(|e| e.key == "m"));
         assert_eq!(
-            payload.links.get("docs").map(|e| e.target.as_str()),
+            payload
+                .links
+                .iter()
+                .find(|e| e.key == "docs")
+                .map(|e| e.target.as_str()),
             Some("https://new-docs.example.com")
         );
         assert_eq!(
-            payload.links.get("google").map(|e| e.target.as_str()),
+            payload
+                .links
+                .iter()
+                .find(|e| e.key == "google")
+                .map(|e| e.target.as_str()),
             Some("https://www.google.com/search?q=%s")
+        );
+    }
+
+    #[tokio::test]
+    async fn dual_keyword_parametrized_and_static_links_route_and_crud_independently() {
+        let (state, _dir) = test_state(false).await;
+        let cookie_hdr = make_jwt_cookie("golinks", "someSuperSecretValue");
+        let app = build_router(state);
+
+        // Add non-parametrized "google" alongside existing parametrized "google"
+        let add_static = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/a/saveLink")
+                    .header(header::COOKIE, &cookie_hdr)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"key":"google","target":"https://www.google.com","tags":["home"]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(add_static.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_str(&body_text(add_static).await).unwrap();
+        let google_entries: Vec<&serde_json::Value> = body["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["key"] == "google")
+            .collect();
+        assert_eq!(google_entries.len(), 2);
+        assert_eq!(google_entries[0]["target"], "https://www.google.com");
+        assert_eq!(
+            google_entries[1]["target"],
+            "https://www.google.com/search?q=%s"
+        );
+
+        // Search without param -> static link
+        let no_param = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/g?q=google")
+                    .header(header::COOKIE, &cookie_hdr)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_param.status(), StatusCode::FOUND);
+        assert_eq!(
+            no_param.headers().get(header::LOCATION).unwrap(),
+            "https://www.google.com"
+        );
+
+        // Search with trailing space only -> static link
+        let trailing_space = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/g?q=google%20")
+                    .header(header::COOKIE, &cookie_hdr)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(trailing_space.status(), StatusCode::FOUND);
+        assert_eq!(
+            trailing_space.headers().get(header::LOCATION).unwrap(),
+            "https://www.google.com"
+        );
+
+        // Search with param -> parametrized link
+        let with_param = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/g?q=google%20rust%20lang")
+                    .header(header::COOKIE, &cookie_hdr)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(with_param.status(), StatusCode::FOUND);
+        assert_eq!(
+            with_param.headers().get(header::LOCATION).unwrap(),
+            "https://www.google.com/search?q=rust+lang"
+        );
+
+        // Delete without target is ambiguous (400)
+        let ambiguous_del = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/a/deleteLink")
+                    .header(header::COOKIE, &cookie_hdr)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"key":"google"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ambiguous_del.status(), StatusCode::BAD_REQUEST);
+
+        // Delete static variant by passing target; parametrized variant remains
+        let del_static = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/a/deleteLink")
+                    .header(header::COOKIE, &cookie_hdr)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"key":"google","target":"https://www.google.com"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_static.status(), StatusCode::OK);
+        let after_del: serde_json::Value =
+            serde_json::from_str(&body_text(del_static).await).unwrap();
+        let remaining_google: Vec<&serde_json::Value> = after_del["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["key"] == "google")
+            .collect();
+        assert_eq!(remaining_google.len(), 1);
+        assert_eq!(
+            remaining_google[0]["target"],
+            "https://www.google.com/search?q=%s"
+        );
+
+        // Now searching without param misses and redirects to edit
+        let miss_no_param = app
+            .oneshot(
+                Request::builder()
+                    .uri("/g?q=google")
+                    .header(header::COOKIE, &cookie_hdr)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(miss_no_param.status(), StatusCode::FOUND);
+        assert_eq!(
+            miss_no_param.headers().get(header::LOCATION).unwrap(),
+            "/#/edit/google"
         );
     }
 
@@ -2562,8 +2738,14 @@ mod tests {
         assert_eq!(save_resp.status(), StatusCode::OK);
         let save_body: serde_json::Value =
             serde_json::from_str(&body_text(save_resp).await).unwrap();
-        assert_eq!(save_body["links"]["gh"]["target"], "https://github.com/%s");
-        assert_eq!(save_body["links"]["gh"]["tags"], json!(["docs", "work"]));
+        let gh_entry = save_body["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["key"] == "gh")
+            .unwrap();
+        assert_eq!(gh_entry["target"], "https://github.com/%s");
+        assert_eq!(gh_entry["tags"], json!(["docs", "work"]));
         assert_eq!(save_body["tags"], json!(["docs", "work"]));
 
         // Redirect behavior is unaffected by tags
@@ -2654,7 +2836,13 @@ mod tests {
         assert_eq!(clear_resp.status(), StatusCode::OK);
         let clear_body: serde_json::Value =
             serde_json::from_str(&body_text(clear_resp).await).unwrap();
-        assert_eq!(clear_body["links"]["gh"]["tags"], json!([]));
+        let cleared_gh = clear_body["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["key"] == "gh")
+            .unwrap();
+        assert_eq!(cleared_gh["tags"], json!([]));
         assert_eq!(clear_body["tags"], json!([]));
     }
 
@@ -2751,10 +2939,13 @@ mod tests {
         assert_eq!(bob_get.status(), StatusCode::OK);
         let bob_body: serde_json::Value = serde_json::from_str(&body_text(bob_get).await).unwrap();
         assert_eq!(bob_body["tags"], json!(["bob-only", "work"]));
-        assert_eq!(
-            bob_body["links"]["docs"]["tags"],
-            json!(["bob-only", "work"])
-        );
+        let bob_docs = bob_body["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["key"] == "docs")
+            .unwrap();
+        assert_eq!(bob_docs["tags"], json!(["bob-only", "work"]));
     }
 
     #[test]
@@ -2792,13 +2983,20 @@ mod tests {
         ] {
             state
                 .db
-                .save_link(alice.user_id, None, k, t, &[])
+                .save_link(alice.user_id, None, None, k, t, &[])
                 .await
                 .unwrap();
         }
         state
             .db
-            .save_link(bob.user_id, None, "calendar", "https://bob.example.com/cal", &[])
+            .save_link(
+                bob.user_id,
+                None,
+                None,
+                "calendar",
+                "https://bob.example.com/cal",
+                &[],
+            )
             .await
             .unwrap();
 
@@ -3771,7 +3969,7 @@ mod tests {
         let app = build_router(state);
         let cookie = make_jwt_cookie("golinks", "someSuperSecretValue");
 
-        // Without fallbackSearchUrl: static link with extra parameters still redirects to static link.
+        // Without fallbackSearchUrl: static link with extra parameters misses (no parametrized variant) and redirects to edit.
         let no_fb = app
             .clone()
             .oneshot(
@@ -3789,7 +3987,7 @@ mod tests {
                 .headers()
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok()),
-            Some("https://docs.example.com")
+            Some("/#/edit/docs")
         );
 
         // Configure fallbackSearchUrl
@@ -4146,12 +4344,26 @@ mod tests {
             .unwrap();
         state
             .db
-            .save_link(alice.user_id, None, "alpha", "https://alpha.example.com", &[])
+            .save_link(
+                alice.user_id,
+                None,
+                None,
+                "alpha",
+                "https://alpha.example.com",
+                &[],
+            )
             .await
             .unwrap();
         state
             .db
-            .save_link(bob.user_id, None, "almanac", "https://almanac.example.com", &[])
+            .save_link(
+                bob.user_id,
+                None,
+                None,
+                "almanac",
+                "https://almanac.example.com",
+                &[],
+            )
             .await
             .unwrap();
 
@@ -4310,7 +4522,7 @@ mod tests {
             Some("https://www.google.com/search?q=rust+%26+axum%3Fv%3D1%25")
         );
 
-        // Static link + extra params WITHOUT fallback -> redirects to static link.
+        // Static link + extra params WITHOUT fallback -> misses (no parametrized variant) and redirects to /#/edit/docs.
         let static_no_fb = app
             .clone()
             .oneshot(
@@ -4328,7 +4540,7 @@ mod tests {
                 .headers()
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok()),
-            Some("https://docs.example.com")
+            Some("/#/edit/docs")
         );
 
         // Miss with params WITHOUT fallback -> /#/edit/unknown + pending query cookie.
