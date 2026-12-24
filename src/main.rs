@@ -1052,7 +1052,7 @@ async fn resolve_and_redirect(
             }
 
             let encoded_key = utf8_percent_encode(link_key, NON_ALPHANUMERIC).to_string();
-            let edit_location = format!("/#/edit/{encoded_key}");
+            let edit_location = format!("/#/edit/{encoded_key}?new=1");
             if state.verbose {
                 eprintln!(
                     "{}",
@@ -1527,7 +1527,7 @@ mod tests {
             ),
             (
                 "/g?q=google/use%20curl/wget",
-                Some("/#/edit/google%2Fuse"),
+                Some("/#/edit/google%2Fuse?new=1"),
                 StatusCode::FOUND,
             ),
             (
@@ -1542,27 +1542,27 @@ mod tests {
             ),
             (
                 "/g?q=key1/subitem",
-                Some("/#/edit/key1%2Fsubitem"),
+                Some("/#/edit/key1%2Fsubitem?new=1"),
                 StatusCode::FOUND,
             ),
             (
                 "/g?q=google%20",
-                Some("/#/edit/google"),
+                Some("/#/edit/google?new=1"),
                 StatusCode::FOUND,
             ),
             (
                 "/g?q=docs%20extra",
-                Some("/#/edit/docs"),
+                Some("/#/edit/docs?new=1"),
                 StatusCode::FOUND,
             ),
             (
                 "/g?q=google",
-                Some("/#/edit/google"),
+                Some("/#/edit/google?new=1"),
                 StatusCode::FOUND,
             ),
             (
                 "/g?q=google/",
-                Some("/#/edit/google%2F"),
+                Some("/#/edit/google%2F?new=1"),
                 StatusCode::FOUND,
             ),
             (
@@ -1572,12 +1572,12 @@ mod tests {
             ),
             (
                 "/g?q=docs/",
-                Some("/#/edit/docs%2F"),
+                Some("/#/edit/docs%2F?new=1"),
                 StatusCode::FOUND,
             ),
             (
                 "/g?q=docs/extra/segments",
-                Some("/#/edit/docs%2Fextra%2Fsegments"),
+                Some("/#/edit/docs%2Fextra%2Fsegments?new=1"),
                 StatusCode::FOUND,
             ),
             (
@@ -1586,7 +1586,7 @@ mod tests {
                 StatusCode::FOUND,
             ),
             ("/", None, StatusCode::OK),
-            ("/g?q=newLink", Some("/#/edit/newLink"), StatusCode::FOUND),
+            ("/g?q=newLink", Some("/#/edit/newLink?new=1"), StatusCode::FOUND),
         ];
 
         for (path, expected_loc, expected_status) in cases {
@@ -1990,7 +1990,7 @@ mod tests {
         assert_eq!(miss_no_param.status(), StatusCode::FOUND);
         assert_eq!(
             miss_no_param.headers().get(header::LOCATION).unwrap(),
-            "/#/edit/google"
+            "/#/edit/google?new=1"
         );
     }
 
@@ -3304,7 +3304,7 @@ mod tests {
         assert_eq!(restored_miss.status(), StatusCode::FOUND);
         assert_eq!(
             restored_miss.headers().get(header::LOCATION).unwrap(),
-            "/#/edit/unknown"
+            "/#/edit/unknown?new=1"
         );
     }
 
@@ -3361,7 +3361,7 @@ mod tests {
         assert_eq!(bob_miss.status(), StatusCode::FOUND);
         assert_eq!(
             bob_miss.headers().get(header::LOCATION).unwrap(),
-            "/#/edit/something"
+            "/#/edit/something?new=1"
         );
 
         let bob_cfg = app
@@ -3762,7 +3762,7 @@ mod tests {
                 .headers()
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok()),
-            Some("/#/edit/docs")
+            Some("/#/edit/docs?new=1")
         );
 
         // Configure fallbackSearchUrl
@@ -4297,7 +4297,7 @@ mod tests {
             Some("https://www.google.com/search?q=rust+%26+axum%3Fv%3D1%25")
         );
 
-        // Static link + extra params WITHOUT fallback -> misses (no parametrized variant) and redirects to /#/edit/docs.
+        // Static link + extra params WITHOUT fallback -> misses (no parametrized variant) and redirects to /#/edit/docs?new=1.
         let static_no_fb = app
             .clone()
             .oneshot(
@@ -4315,10 +4315,10 @@ mod tests {
                 .headers()
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok()),
-            Some("/#/edit/docs")
+            Some("/#/edit/docs?new=1")
         );
 
-        // Miss with params WITHOUT fallback -> /#/edit/unknown.
+        // Miss with params WITHOUT fallback -> /#/edit/unknown?new=1.
         let miss_edit = app
             .clone()
             .oneshot(
@@ -4336,7 +4336,7 @@ mod tests {
                 .headers()
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok()),
-            Some("/#/edit/unknown")
+            Some("/#/edit/unknown?new=1")
         );
 
         // Configure fallbackSearchUrl

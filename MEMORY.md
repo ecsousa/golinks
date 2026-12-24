@@ -22,7 +22,7 @@ Living project memory, design decisions, and current state for `golinks`.
     - Non-empty `q` trims leading whitespace and splits on the first space (` `) only—`/` is allowed inside keywords (e.g., `key1/subitem something else` resolves keyword `key1/subitem` with substitution `something else`). The engine determines whether a non-whitespace parameter is present (`is_parametrized = !rest.trim().is_empty()`) and looks up `(user_id, keyword, is_parametrized)`.
     - **Link found (no parameter, `is_parametrized = false`):** Redirects directly to the target.
     - **Link found (with parameter, `is_parametrized = true`):** Encodes the remainder with `form_urlencoded::byte_serialize` (spaces → `+`, `/` → `%2F`) and substitutes `%s`.
-    - **Link not found:** If `fallback_search_url` is saved in `user_config`, encodes the full trimmed query with `form_urlencoded::byte_serialize`, substitutes `%s`, and redirects (`302 Found`) directly to the fallback search URL. Otherwise redirects (`302 Found`) to `/#/edit/<percent-encoded keyword>`.
+    - **Link not found:** If `fallback_search_url` is saved in `user_config`, encodes the full trimmed query with `form_urlencoded::byte_serialize`, substitutes `%s`, and redirects (`302 Found`) directly to the fallback search URL. Otherwise redirects (`302 Found`) to `/#/edit/<percent-encoded keyword>?new=1` so the UI opens **New Link** with `<keyword>` pre-filled even when the opposite parameter variant already exists.
 - **Fallback (any unmatched path):**
   - Authenticated: returns `404 Not Found` (`{ "error": "Not found" }`) with refreshed `Set-Cookie`.
   - Unauthenticated + OIDC mode: redirects (`302 Found`) to the OIDC provider with `next` preserved (leading to `404` after login).

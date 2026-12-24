@@ -685,45 +685,49 @@ impl Database {
                     (None, true)
                 };
 
-                if check_conflict {
-                    let exists: Option<i32> = sqlx::query_scalar(
-                        "SELECT 1 FROM links \
-                         WHERE user_id = ? AND link_keyword = ? AND is_parametrized = ?",
+                let link_id: i32 = if check_conflict {
+                    let inserted: Option<i32> = sqlx::query_scalar(
+                        "INSERT INTO links (user_id, link_keyword, link_target, is_parametrized) \
+                         VALUES (?, ?, ?, ?) \
+                         ON CONFLICT (user_id, link_keyword, is_parametrized) DO NOTHING \
+                         RETURNING link_id",
                     )
                     .bind(user_id)
                     .bind(key)
+                    .bind(target)
                     .bind(is_parametrized)
                     .fetch_optional(&mut *tx)
                     .await?;
-                    if exists.is_some() {
+                    let Some(id) = inserted else {
                         return Ok(SaveLinkResult::Conflict);
+                    };
+                    if let Some((orig, orig_is_param)) = rename_from {
+                        sqlx::query(
+                            "DELETE FROM links \
+                             WHERE user_id = ? AND link_keyword = ? AND is_parametrized = ?",
+                        )
+                        .bind(user_id)
+                        .bind(orig)
+                        .bind(orig_is_param)
+                        .execute(&mut *tx)
+                        .await?;
                     }
-                }
-
-                if let Some((orig, orig_is_param)) = rename_from {
-                    sqlx::query(
-                        "DELETE FROM links \
-                         WHERE user_id = ? AND link_keyword = ? AND is_parametrized = ?",
+                    id
+                } else {
+                    sqlx::query_scalar(
+                        "INSERT INTO links (user_id, link_keyword, link_target, is_parametrized) \
+                         VALUES (?, ?, ?, ?) \
+                         ON CONFLICT (user_id, link_keyword, is_parametrized) \
+                         DO UPDATE SET link_target = EXCLUDED.link_target, updated_on = CURRENT_TIMESTAMP \
+                         RETURNING link_id",
                     )
                     .bind(user_id)
-                    .bind(orig)
-                    .bind(orig_is_param)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                let link_id: i32 = sqlx::query_scalar(
-                    "INSERT INTO links (user_id, link_keyword, link_target, is_parametrized) \
-                     VALUES (?, ?, ?, ?) \
-                     ON CONFLICT (user_id, link_keyword, is_parametrized) \
-                     DO UPDATE SET link_target = EXCLUDED.link_target, updated_on = CURRENT_TIMESTAMP \
-                     RETURNING link_id",
-                )
-                .bind(user_id)
-                .bind(key)
-                .bind(target)
-                .bind(is_parametrized)
-                .fetch_one(&mut *tx)
-                .await?;
+                    .bind(key)
+                    .bind(target)
+                    .bind(is_parametrized)
+                    .fetch_one(&mut *tx)
+                    .await?
+                };
 
                 sqlx::query("DELETE FROM link_tags WHERE link_id = ?")
                     .bind(link_id)
@@ -815,45 +819,49 @@ impl Database {
                     (None, true)
                 };
 
-                if check_conflict {
-                    let exists: Option<i32> = sqlx::query_scalar(
-                        "SELECT 1 FROM links \
-                         WHERE user_id = $1 AND link_keyword = $2 AND is_parametrized = $3",
+                let link_id: i32 = if check_conflict {
+                    let inserted: Option<i32> = sqlx::query_scalar(
+                        "INSERT INTO links (user_id, link_keyword, link_target, is_parametrized) \
+                         VALUES ($1, $2, $3, $4) \
+                         ON CONFLICT (user_id, link_keyword, is_parametrized) DO NOTHING \
+                         RETURNING link_id",
                     )
                     .bind(user_id)
                     .bind(key)
+                    .bind(target)
                     .bind(is_parametrized)
                     .fetch_optional(&mut *tx)
                     .await?;
-                    if exists.is_some() {
+                    let Some(id) = inserted else {
                         return Ok(SaveLinkResult::Conflict);
+                    };
+                    if let Some((orig, orig_is_param)) = rename_from {
+                        sqlx::query(
+                            "DELETE FROM links \
+                             WHERE user_id = $1 AND link_keyword = $2 AND is_parametrized = $3",
+                        )
+                        .bind(user_id)
+                        .bind(orig)
+                        .bind(orig_is_param)
+                        .execute(&mut *tx)
+                        .await?;
                     }
-                }
-
-                if let Some((orig, orig_is_param)) = rename_from {
-                    sqlx::query(
-                        "DELETE FROM links \
-                         WHERE user_id = $1 AND link_keyword = $2 AND is_parametrized = $3",
+                    id
+                } else {
+                    sqlx::query_scalar(
+                        "INSERT INTO links (user_id, link_keyword, link_target, is_parametrized) \
+                         VALUES ($1, $2, $3, $4) \
+                         ON CONFLICT (user_id, link_keyword, is_parametrized) \
+                         DO UPDATE SET link_target = EXCLUDED.link_target, updated_on = CURRENT_TIMESTAMP \
+                         RETURNING link_id",
                     )
                     .bind(user_id)
-                    .bind(orig)
-                    .bind(orig_is_param)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                let link_id: i32 = sqlx::query_scalar(
-                    "INSERT INTO links (user_id, link_keyword, link_target, is_parametrized) \
-                     VALUES ($1, $2, $3, $4) \
-                     ON CONFLICT (user_id, link_keyword, is_parametrized) \
-                     DO UPDATE SET link_target = EXCLUDED.link_target, updated_on = CURRENT_TIMESTAMP \
-                     RETURNING link_id",
-                )
-                .bind(user_id)
-                .bind(key)
-                .bind(target)
-                .bind(is_parametrized)
-                .fetch_one(&mut *tx)
-                .await?;
+                    .bind(key)
+                    .bind(target)
+                    .bind(is_parametrized)
+                    .fetch_one(&mut *tx)
+                    .await?
+                };
 
                 sqlx::query("DELETE FROM link_tags WHERE link_id = $1")
                     .bind(link_id)

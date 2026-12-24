@@ -29,6 +29,7 @@ export default function EditLink({
   const optionRefs = useRef([]);
 
   const routeKeyword = rawParam ? decodeURIComponent(rawParam) : '';
+  const isNewMode = searchParams.get('new') === '1';
   const queryTarget = searchParams.get('target');
   const editTarget =
     queryTarget !== null
@@ -38,7 +39,7 @@ export default function EditLink({
         : null;
 
   const existingEntry = useMemo(() => {
-    if (!routeKeyword) return null;
+    if (!routeKeyword || isNewMode) return null;
     const list = Array.isArray(links) ? links : [];
     if (editTarget !== null) {
       return (
@@ -48,7 +49,7 @@ export default function EditLink({
       );
     }
     return list.find((item) => item.key === routeKeyword) || null;
-  }, [links, routeKeyword, editTarget]);
+  }, [links, routeKeyword, editTarget, isNewMode]);
   const isExisting = Boolean(existingEntry);
 
   const [keyInput, setKeyInput] = useState(routeKeyword);
