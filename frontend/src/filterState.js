@@ -9,7 +9,8 @@ export const INITIAL_FILTER_STATE = {
 export function hasMixedTagging(links) {
   let hasTagged = false;
   let hasUntagged = false;
-  for (const entry of Object.values(links || {})) {
+  const items = Array.isArray(links) ? links : Object.values(links || {});
+  for (const entry of items) {
     if (Array.isArray(entry?.tags) && entry.tags.length > 0) {
       hasTagged = true;
     } else {

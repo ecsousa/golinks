@@ -30,28 +30,9 @@ export async function getLinks() {
     throw new Error(data.error || `Failed to load links (${resp.status})`);
   }
   return {
-    links: data.links || {},
+    links: Array.isArray(data.links) ? data.links : [],
     tags: Array.isArray(data.tags) ? data.tags : [],
   };
-}
-
-export async function suggestLinks(keyword) {
-  const resp = await fetch(
-    `/a/suggestLinks?keyword=${encodeURIComponent(keyword)}`,
-    {
-      method: 'GET',
-      credentials: 'same-origin',
-      headers: { Accept: 'application/json' },
-    }
-  );
-  const data = await parseJsonSafe(resp);
-  if (resp.status === 401) {
-    throw new UnauthorizedError(data.oidcEnabled);
-  }
-  if (!resp.ok) {
-    throw new Error(data.error || `Failed to load suggestions (${resp.status})`);
-  }
-  return Array.isArray(data.suggestions) ? data.suggestions : [];
 }
 
 export async function login(secret) {
@@ -68,12 +49,18 @@ export async function login(secret) {
   return data;
 }
 
-export async function saveLink({ originalKey, key, target, tags = [] }) {
+export async function saveLink({
+  originalKey,
+  originalTarget,
+  key,
+  target,
+  tags = [],
+}) {
   const resp = await fetch('/a/saveLink', {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ originalKey, key, target, tags }),
+    body: JSON.stringify({ originalKey, originalTarget, key, target, tags }),
   });
   const data = await parseJsonSafe(resp);
   if (resp.status === 401) {
@@ -83,17 +70,17 @@ export async function saveLink({ originalKey, key, target, tags = [] }) {
     throw new Error(data.error || `Failed to save link (${resp.status})`);
   }
   return {
-    links: data.links || {},
+    links: Array.isArray(data.links) ? data.links : [],
     tags: Array.isArray(data.tags) ? data.tags : [],
   };
 }
 
-export async function deleteLink(key) {
+export async function deleteLink(key, target) {
   const resp = await fetch('/a/deleteLink', {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ key }),
+    body: JSON.stringify({ key, target }),
   });
   const data = await parseJsonSafe(resp);
   if (resp.status === 401) {
@@ -103,7 +90,7 @@ export async function deleteLink(key) {
     throw new Error(data.error || `Failed to delete link (${resp.status})`);
   }
   return {
-    links: data.links || {},
+    links: Array.isArray(data.links) ? data.links : [],
     tags: Array.isArray(data.tags) ? data.tags : [],
   };
 }

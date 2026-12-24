@@ -1,76 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useLocation, useNavigate, useParams } from 'react-router-dom';
-import { deleteLink, saveLink, suggestLinks, UnauthorizedError } from '../api.js';
-import { buildOpenSearchUrl } from '../openUrl.js';
+import {
+  useLocation,
+  useNavigate,
+  useParams,
+  useSearchParams,
+} from 'react-router-dom';
+import { deleteLink, saveLink, UnauthorizedError } from '../api.js';
 import {
   commitTagText,
   filterTagSuggestions,
   moveHighlightIndex,
   resolveTagKeyAction,
 } from '../tagAutocomplete.js';
-
-const PENDING_QUERY_COOKIE = 'golinks_pending_query';
-
-function clearPendingQueryCookie() {
-  const secureAttr = window.location.protocol === 'https:' ? '; Secure' : '';
-  document.cookie = `${PENDING_QUERY_COOKIE}=; Path=/; Max-Age=0; SameSite=Lax${secureAttr}`;
-}
-
-function decodeBase64UrlUtf8(raw) {
-  const normalized = raw.replace(/-/g, '+').replace(/_/g, '/');
-  const padLen = (4 - (normalized.length % 4)) % 4;
-  const padded = normalized + '='.repeat(padLen);
-  const binary = window.atob(padded);
-  const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
-  return new TextDecoder().decode(bytes);
-}
-
-function readMissContextFromCookie(expectedKey) {
-  const cookiePairs = document.cookie ? document.cookie.split(';') : [];
-  let rawValue = null;
-  for (const pair of cookiePairs) {
-    const idx = pair.indexOf('=');
-    if (idx === -1) continue;
-    const name = pair.slice(0, idx).trim();
-    if (name === PENDING_QUERY_COOKIE) {
-      rawValue = pair.slice(idx + 1).trim();
-      break;
-    }
-  }
-  if (!rawValue) return null;
-
-  try {
-    const parsed = JSON.parse(decodeBase64UrlUtf8(rawValue));
-    if (
-      parsed &&
-      parsed.key === expectedKey &&
-      typeof parsed.rest === 'string'
-    ) {
-      return { key: expectedKey, rest: parsed.rest };
-    }
-  } catch {
-    // Ignore malformed cookie values
-  }
-  return null;
-}
-
-function readMissContextFromState(locationState, expectedKey) {
-  const ctx = locationState?.missContext;
-  if (ctx && ctx.key === expectedKey && typeof ctx.rest === 'string') {
-    return { key: expectedKey, rest: ctx.rest };
-  }
-  return null;
-}
-
-function safeDecodeQuery(raw) {
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return raw;
-  }
-}
 
 export default function EditLink({
   links,
@@ -79,16 +22,35 @@ export default function EditLink({
   onUnauthorized,
 }) {
   const { keyword: rawParam } = useParams();
+  const [searchParams] = useSearchParams();
   const location = useLocation();
   const navigate = useNavigate();
   const tagInputRef = useRef(null);
   const optionRefs = useRef([]);
 
   const routeKeyword = rawParam ? decodeURIComponent(rawParam) : '';
-  const isExisting = Boolean(
-    routeKeyword && Object.prototype.hasOwnProperty.call(links, routeKeyword)
-  );
-  const existingEntry = isExisting ? links[routeKeyword] : null;
+  const isNewMode = searchParams.get('new') === '1';
+  const queryTarget = searchParams.get('target');
+  const editTarget =
+    queryTarget !== null
+      ? queryTarget
+      : typeof location.state?.editTarget === 'string'
+        ? location.state.editTarget
+        : null;
+
+  const existingEntry = useMemo(() => {
+    if (!routeKeyword || isNewMode) return null;
+    const list = Array.isArray(links) ? links : [];
+    if (editTarget !== null) {
+      return (
+        list.find(
+          (item) => item.key === routeKeyword && item.target === editTarget
+        ) || null
+      );
+    }
+    return list.find((item) => item.key === routeKeyword) || null;
+  }, [links, routeKeyword, editTarget, isNewMode]);
+  const isExisting = Boolean(existingEntry);
 
   const [keyInput, setKeyInput] = useState(routeKeyword);
   const [targetInput, setTargetInput] = useState(existingEntry?.target || '');
@@ -100,17 +62,6 @@ export default function EditLink({
   const [dropdownDismissed, setDropdownDismissed] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const [suggestions, setSuggestions] = useState([]);
-  const [missContext, setMissContext] = useState(() => {
-    if (isExisting || !routeKeyword) return null;
-    return (
-      readMissContextFromCookie(routeKeyword) ||
-      readMissContextFromState(location.state, routeKeyword)
-    );
-  });
-  const lastConsumedKeyRef = useRef(routeKeyword);
-  const fromMiss = Boolean(missContext);
-  const pendingRestRaw = missContext?.rest || '';
 
   const tagSuggestions = useMemo(
     () => filterTagSuggestions(tagInput, allTags, tags),
@@ -141,80 +92,6 @@ export default function EditLink({
     if (!showTagSuggestions) return;
     optionRefs.current[safeActiveIndex]?.scrollIntoView({ block: 'nearest' });
   }, [showTagSuggestions, safeActiveIndex]);
-
-  useEffect(() => {
-    let nextCtx = missContext;
-    if (lastConsumedKeyRef.current !== routeKeyword) {
-      lastConsumedKeyRef.current = routeKeyword;
-      nextCtx =
-        !isExisting && routeKeyword
-          ? readMissContextFromCookie(routeKeyword) ||
-            readMissContextFromState(location.state, routeKeyword)
-          : null;
-      setMissContext(nextCtx);
-    } else if (isExisting || !routeKeyword) {
-      nextCtx = null;
-      setMissContext(null);
-    }
-    clearPendingQueryCookie();
-
-    if (!isExisting && routeKeyword && nextCtx) {
-      const existingStateCtx = readMissContextFromState(
-        location.state,
-        routeKeyword
-      );
-      if (!existingStateCtx || existingStateCtx.rest !== nextCtx.rest) {
-        const baseState =
-          location.state && typeof location.state === 'object'
-            ? location.state
-            : {};
-        navigate(location.pathname, {
-          replace: true,
-          state: {
-            ...baseState,
-            missContext: { key: routeKeyword, rest: nextCtx.rest },
-          },
-        });
-      }
-    }
-  }, [
-    routeKeyword,
-    isExisting,
-    missContext,
-    location.pathname,
-    location.state,
-    navigate,
-  ]);
-
-  useEffect(() => {
-    if (isExisting || !routeKeyword || !fromMiss) {
-      setSuggestions([]);
-      return;
-    }
-    let cancelled = false;
-    suggestLinks(routeKeyword)
-      .then((items) => {
-        if (!cancelled) {
-          setSuggestions(items);
-        }
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        if (err instanceof UnauthorizedError) {
-          onUnauthorized(err.oidcEnabled);
-          return;
-        }
-        setSuggestions([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [routeKeyword, isExisting, fromMiss, onUnauthorized]);
-
-  function handleSuggestionClick(suggestedKey) {
-    const paramValue = pendingRestRaw ? safeDecodeQuery(pendingRestRaw) : '';
-    window.location.assign(buildOpenSearchUrl(suggestedKey, paramValue));
-  }
 
   function selectTagSuggestion(tag) {
     setTags((prev) => commitTagText(tag, prev));
@@ -304,7 +181,8 @@ export default function EditLink({
     setBusy(true);
     try {
       const updated = await saveLink({
-        originalKey: isExisting ? routeKeyword : undefined,
+        originalKey: isExisting ? existingEntry.key : undefined,
+        originalTarget: isExisting ? existingEntry.target : undefined,
         key: keyInput.trim(),
         target: targetInput.trim(),
         tags: finalTags,
@@ -326,7 +204,7 @@ export default function EditLink({
     setError('');
     setBusy(true);
     try {
-      const updated = await deleteLink(routeKeyword);
+      const updated = await deleteLink(existingEntry.key, existingEntry.target);
       onDataUpdated(updated);
       navigate('/', { replace: true });
     } catch (err) {
@@ -341,30 +219,6 @@ export default function EditLink({
 
   return (
     <div className="page-shell">
-      {!isExisting && routeKeyword && fromMiss && suggestions.length > 0 && (
-        <section className="card suggestions-card" aria-label="Did you mean?">
-          <h2>Did you mean?</h2>
-          {pendingRestRaw && (
-            <p className="muted suggestions-query">
-              Redirecting with query: <code>{safeDecodeQuery(pendingRestRaw)}</code>
-            </p>
-          )}
-          <div className="suggestions-list">
-            {suggestions.map((item) => (
-              <button
-                key={item.key}
-                type="button"
-                className="suggestion-item"
-                onClick={() => handleSuggestionClick(item.key)}
-                disabled={busy}
-              >
-                <span className="suggestion-key">{item.key}</span>
-                <span className="suggestion-target">{item.target}</span>
-              </button>
-            ))}
-          </div>
-        </section>
-      )}
       <div className="card edit-card">
         <h1>{isExisting ? `Edit "${routeKeyword}"` : 'New Link'}</h1>
         {error && (
