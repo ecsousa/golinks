@@ -840,7 +840,7 @@ async fn handle_save_link(
         Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid JSON payload"),
     };
 
-    let key = req.key.trim().to_string();
+    let key = req.key.trim().to_lowercase();
     let target = req.target.trim().to_string();
     if let Err(msg) = validate_link_key(&key) {
         return json_error(StatusCode::BAD_REQUEST, msg);
@@ -1018,11 +1018,22 @@ async fn resolve_and_redirect(
     decoded_rest: &str,
 ) -> Response {
     let has_param = !decoded_rest.trim().is_empty();
-    let template = match state
+    let lower_key = link_key.to_lowercase();
+    let lookup_result = match state
         .db
-        .get_link_target(user.user_id, link_key, has_param)
+        .get_link_target(user.user_id, &lower_key, has_param)
         .await
     {
+        Ok(Some(t)) => Ok(Some(t)),
+        Ok(None) if lower_key != link_key => {
+            state
+                .db
+                .get_link_target(user.user_id, link_key, has_param)
+                .await
+        }
+        other => other,
+    };
+    let template = match lookup_result {
         Ok(Some(t)) => t,
         Ok(None) => {
             let fallback_url = match state.db.get_user_config(user.user_id).await {
@@ -1051,7 +1062,7 @@ async fn resolve_and_redirect(
                 return with_set_cookie(resp, refreshed_cookie);
             }
 
-            let encoded_key = utf8_percent_encode(link_key, NON_ALPHANUMERIC).to_string();
+            let encoded_key = utf8_percent_encode(&lower_key, NON_ALPHANUMERIC).to_string();
             let edit_location = format!("/#/edit/{encoded_key}?new=1");
             if state.verbose {
                 eprintln!(
@@ -1586,7 +1597,13 @@ mod tests {
                 StatusCode::FOUND,
             ),
             ("/", None, StatusCode::OK),
-            ("/g?q=newLink", Some("/#/edit/newLink?new=1"), StatusCode::FOUND),
+            ("/g?q=newLink", Some("/#/edit/newlink?new=1"), StatusCode::FOUND),
+            ("/g?q=DOCS", Some("https://docs.example.com"), StatusCode::FOUND),
+            (
+                "/g?q=GOOGLE%20rust",
+                Some("https://www.google.com/search?q=rust"),
+                StatusCode::FOUND,
+            ),
         ];
 
         for (path, expected_loc, expected_status) in cases {
@@ -2086,13 +2103,72 @@ mod tests {
                     .header(header::COOKIE, &cookie_hdr)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"key":"team/docs","target":"https://docs.example.com/%s"}"#,
+                        r#"{"key":"Team/Docs","target":"https://docs.example.com/%s"}"#,
                     ))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(slash_resp.status(), StatusCode::OK);
+        let slash_body: serde_json::Value =
+            serde_json::from_str(&body_text(slash_resp).await).unwrap();
+        assert!(
+            slash_body["links"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["key"] == "team/docs")
+        );
+        assert!(
+            !slash_body["links"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["key"] == "Team/Docs")
+        );
+
+        // Case-insensitive duplicate (uppercase of existing lowercase key) returns 409 Conflict.
+        let dup_upper = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/a/saveLink")
+                    .header(header::COOKIE, &cookie_hdr)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"key":"TEAM/DOCS","target":"https://other.example.com/%s"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_upper.status(), StatusCode::CONFLICT);
+
+        // Unicode character that expands on lowercasing ('İ' -> 2 chars) is length-checked after lowercasing.
+        let expanding_key = "İ".repeat(20);
+        assert_eq!(expanding_key.chars().count(), 20);
+        assert_eq!(expanding_key.to_lowercase().chars().count(), 40);
+        let expanding_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/a/saveLink")
+                    .header(header::COOKIE, &cookie_hdr)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_string(&json!({
+                            "key": expanding_key,
+                            "target": "https://example.com",
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(expanding_resp.status(), StatusCode::BAD_REQUEST);
 
         for invalid_key in ["/leading", "has space", "has?query", "has#frag"] {
             let bad_resp = app

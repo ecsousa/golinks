@@ -652,6 +652,8 @@ impl Database {
         tags: &[String],
     ) -> Result<SaveLinkResult, DbError> {
         let is_parametrized = is_target_parametrized(target);
+        let normalized_key = key.trim().to_lowercase();
+        let key = normalized_key.as_str();
         let orig_key = original_key.map(str::trim).filter(|s| !s.is_empty());
         let orig_target = original_target.map(str::trim).filter(|s| !s.is_empty());
 
@@ -1421,7 +1423,7 @@ mod tests {
         let uid = user.user_id;
 
         let SaveLinkResult::Saved(payload) = db
-            .save_link(uid, None, None, "docs", "https://docs.example.com", &[])
+            .save_link(uid, None, None, "Docs", "https://docs.example.com", &[])
             .await
             .expect("insert docs")
         else {
