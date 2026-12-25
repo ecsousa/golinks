@@ -183,7 +183,7 @@ export default function EditLink({
       const updated = await saveLink({
         originalKey: isExisting ? existingEntry.key : undefined,
         originalTarget: isExisting ? existingEntry.target : undefined,
-        key: keyInput.trim(),
+        key: keyInput.trim().toLowerCase(),
         target: targetInput.trim(),
         tags: finalTags,
       });
