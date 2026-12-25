@@ -27,6 +27,7 @@ export default function EditLink({
   const navigate = useNavigate();
   const tagInputRef = useRef(null);
   const optionRefs = useRef([]);
+  const deleteButtonRef = useRef(null);
 
   const routeKeyword = rawParam ? decodeURIComponent(rawParam) : '';
   const isNewMode = searchParams.get('new') === '1';
@@ -61,7 +62,9 @@ export default function EditLink({
   const [activeSuggestionIndex, setActiveSuggestionIndex] = useState(0);
   const [dropdownDismissed, setDropdownDismissed] = useState(false);
   const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState(null); // 'save' | 'delete' | null
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const busy = busyAction !== null;
 
   const tagSuggestions = useMemo(
     () => filterTagSuggestions(tagInput, allTags, tags),
@@ -81,8 +84,21 @@ export default function EditLink({
     setTagInput('');
     setActiveSuggestionIndex(0);
     setDropdownDismissed(false);
+    setConfirmDeleteOpen(false);
     setError('');
   }, [routeKeyword, existingEntry]);
+
+  useEffect(() => {
+    if (!confirmDeleteOpen) return;
+    function onKeyDown(e) {
+      if (e.key === 'Escape' && !busy) {
+        setConfirmDeleteOpen(false);
+        deleteButtonRef.current?.focus();
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [confirmDeleteOpen, busy]);
 
   useEffect(() => {
     setActiveSuggestionIndex(0);
@@ -174,11 +190,12 @@ export default function EditLink({
 
   async function handleSave(e) {
     e.preventDefault();
+    if (busy) return;
     const finalTags = commitTagText(tagInput, tags);
     setTags(finalTags);
     setTagInput('');
     setError('');
-    setBusy(true);
+    setBusyAction('save');
     try {
       const updated = await saveLink({
         originalKey: isExisting ? existingEntry.key : undefined,
@@ -195,14 +212,26 @@ export default function EditLink({
         return;
       }
       setError(err.message || 'Failed to save link.');
-      setBusy(false);
+      setBusyAction(null);
     }
   }
 
-  async function handleDelete() {
-    if (!isExisting) return;
+  function handleDeleteClick() {
+    if (!isExisting || busy) return;
     setError('');
-    setBusy(true);
+    setConfirmDeleteOpen(true);
+  }
+
+  function handleCancelDelete() {
+    if (busy) return;
+    setConfirmDeleteOpen(false);
+    deleteButtonRef.current?.focus();
+  }
+
+  async function handleConfirmDelete() {
+    if (!isExisting || busy) return;
+    setError('');
+    setBusyAction('delete');
     try {
       const updated = await deleteLink(existingEntry.key, existingEntry.target);
       onDataUpdated(updated);
@@ -212,8 +241,9 @@ export default function EditLink({
         onUnauthorized(err.oidcEnabled);
         return;
       }
+      setConfirmDeleteOpen(false);
       setError(err.message || 'Failed to delete link.');
-      setBusy(false);
+      setBusyAction(null);
     }
   }
 
@@ -360,7 +390,7 @@ export default function EditLink({
                 onMouseDown={(e) => e.preventDefault()}
                 disabled={busy}
               >
-                {busy ? 'Saving…' : 'Save'}
+                {busyAction === 'save' ? 'Saving…' : 'Save'}
               </button>
               <button
                 type="button"
@@ -373,9 +403,10 @@ export default function EditLink({
             </div>
             {isExisting && (
               <button
+                ref={deleteButtonRef}
                 type="button"
                 className="btn btn-danger"
-                onClick={handleDelete}
+                onClick={handleDeleteClick}
                 disabled={busy}
               >
                 Delete
@@ -384,6 +415,48 @@ export default function EditLink({
           </div>
         </form>
       </div>
+
+      {confirmDeleteOpen && existingEntry && (
+        <div
+          className="modal-backdrop"
+          onClick={handleCancelDelete}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-dialog-title"
+          aria-describedby="delete-dialog-desc"
+        >
+          <div className="card modal-card" onClick={(e) => e.stopPropagation()}>
+            <h2 id="delete-dialog-title">
+              Delete &ldquo;{existingEntry.key}&rdquo;?
+            </h2>
+            <p className="muted modal-target" title={existingEntry.target}>
+              {existingEntry.target}
+            </p>
+            <p id="delete-dialog-desc" className="modal-description">
+              This link will be permanently removed.
+            </p>
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                autoFocus
+                onClick={handleCancelDelete}
+                disabled={busy}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={handleConfirmDelete}
+                disabled={busy}
+              >
+                {busyAction === 'delete' ? 'Deleting…' : 'Delete'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

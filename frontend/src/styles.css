@@ -352,6 +352,12 @@ body {
   white-space: nowrap;
 }
 
+.modal-description {
+  margin: 0;
+  font-size: 0.92rem;
+  color: var(--text);
+}
+
 .modal-actions {
   display: flex;
   justify-content: flex-end;
