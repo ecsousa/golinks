@@ -4,12 +4,15 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { INITIAL_FILTER_STATE, hasMixedTagging } from '../filterState.js';
 import { buildOpenSearchUrl } from '../openUrl.js';
+import ThemeToggleButton from './ThemeToggleButton.jsx';
 
 export default function LinkList({
   links,
   tags = [],
   filters = INITIAL_FILTER_STATE,
   onFiltersChange,
+  theme = 'light',
+  onToggleTheme,
 }) {
   const navigate = useNavigate();
   const { query, selectedTags, uncategorizedSelected } = filters;
@@ -106,6 +109,7 @@ export default function LinkList({
           <p className="muted">{links.length} links configured</p>
         </div>
         <div className="header-actions">
+          <ThemeToggleButton theme={theme} onToggle={onToggleTheme} />
           <button
             type="button"
             className="btn btn-secondary btn-icon"

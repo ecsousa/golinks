@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { getConfig, saveConfig, UnauthorizedError } from '../api.js';
+import ThemeToggleButton from './ThemeToggleButton.jsx';
 
 const MAX_TEMPLATE_URL_CHARS = 512;
 
@@ -41,7 +42,7 @@ function validateTemplateUrl(raw, label) {
   return null;
 }
 
-export default function Settings({ onUnauthorized }) {
+export default function Settings({ onUnauthorized, theme = 'light', onToggleTheme }) {
   const navigate = useNavigate();
   const [fallbackSearchUrl, setFallbackSearchUrl] = useState('');
   const [fallbackSuggestionsUrl, setFallbackSuggestionsUrl] = useState('');
@@ -120,7 +121,12 @@ export default function Settings({ onUnauthorized }) {
   return (
     <div className="page-shell">
       <div className="card edit-card">
-        <h1>Settings</h1>
+        <div className="settings-header">
+          <h1>Settings</h1>
+          <div className="header-actions">
+            <ThemeToggleButton theme={theme} onToggle={onToggleTheme} />
+          </div>
+        </div>
         {loading ? (
           <p className="muted">Loading…</p>
         ) : loadError ? (
