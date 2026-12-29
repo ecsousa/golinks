@@ -5,12 +5,19 @@ import { HashRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { getLinks, UnauthorizedError } from './api.js';
 import { INITIAL_FILTER_STATE, reconcileFilters } from './filterState.js';
 import { navigateAfterLogin } from './postLogin.js';
+import {
+  applyThemeAttribute,
+  getEffectiveTheme,
+  saveThemePreference,
+  subscribeToSystemTheme,
+} from './theme.js';
 import LoginPage from './components/LoginPage.jsx';
 import LinkList from './components/LinkList.jsx';
 import EditLink from './components/EditLink.jsx';
 import Settings from './components/Settings.jsx';
 
 export default function App() {
+  const [theme, setTheme] = useState(() => getEffectiveTheme());
   const [status, setStatus] = useState('loading'); // 'loading' | 'unauthenticated' | 'authenticated' | 'error'
   const [links, setLinks] = useState([]);
   const [tags, setTags] = useState([]);
@@ -49,6 +56,19 @@ export default function App() {
   useEffect(() => {
     refreshLinks();
   }, [refreshLinks]);
+
+  useEffect(() => {
+    applyThemeAttribute(theme);
+    return subscribeToSystemTheme((nextTheme) => {
+      setTheme(nextTheme);
+    });
+  }, [theme]);
+
+  const handleToggleTheme = useCallback(() => {
+    const next = theme === 'dark' ? 'light' : 'dark';
+    saveThemePreference(next);
+    setTheme(next);
+  }, [theme]);
 
   const handleLoginSuccess = useCallback(() => {
     navigateAfterLogin(window.location);
@@ -100,6 +120,8 @@ export default function App() {
               tags={tags}
               filters={filters}
               onFiltersChange={setFilters}
+              theme={theme}
+              onToggleTheme={handleToggleTheme}
             />
           }
         />
@@ -127,7 +149,13 @@ export default function App() {
         />
         <Route
           path="/settings"
-          element={<Settings onUnauthorized={handleUnauthorized} />}
+          element={
+            <Settings
+              onUnauthorized={handleUnauthorized}
+              theme={theme}
+              onToggleTheme={handleToggleTheme}
+            />
+          }
         />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
