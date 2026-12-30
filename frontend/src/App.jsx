@@ -15,6 +15,7 @@ import LoginPage from './components/LoginPage.jsx';
 import LinkList from './components/LinkList.jsx';
 import EditLink from './components/EditLink.jsx';
 import Settings from './components/Settings.jsx';
+import AppFooter from './components/AppFooter.jsx';
 
 export default function App() {
   const [theme, setTheme] = useState(() => getEffectiveTheme());
@@ -111,54 +112,57 @@ export default function App() {
 
   return (
     <HashRouter>
-      <Routes>
-        <Route
-          path="/"
-          element={
-            <LinkList
-              links={links}
-              tags={tags}
-              filters={filters}
-              onFiltersChange={setFilters}
-              theme={theme}
-              onToggleTheme={handleToggleTheme}
-            />
-          }
-        />
-        <Route
-          path="/edit"
-          element={
-            <EditLink
-              links={links}
-              allTags={tags}
-              onDataUpdated={handleDataUpdated}
-              onUnauthorized={handleUnauthorized}
-            />
-          }
-        />
-        <Route
-          path="/edit/:keyword"
-          element={
-            <EditLink
-              links={links}
-              allTags={tags}
-              onDataUpdated={handleDataUpdated}
-              onUnauthorized={handleUnauthorized}
-            />
-          }
-        />
-        <Route
-          path="/settings"
-          element={
-            <Settings
-              onUnauthorized={handleUnauthorized}
-              theme={theme}
-              onToggleTheme={handleToggleTheme}
-            />
-          }
-        />
-        <Route path="*" element={<Navigate to="/" replace />} />
-      </Routes>
+      <div className="page-shell">
+        <Routes>
+          <Route
+            path="/"
+            element={
+              <LinkList
+                links={links}
+                tags={tags}
+                filters={filters}
+                onFiltersChange={setFilters}
+                theme={theme}
+                onToggleTheme={handleToggleTheme}
+              />
+            }
+          />
+          <Route
+            path="/edit"
+            element={
+              <EditLink
+                links={links}
+                allTags={tags}
+                onDataUpdated={handleDataUpdated}
+                onUnauthorized={handleUnauthorized}
+              />
+            }
+          />
+          <Route
+            path="/edit/:keyword"
+            element={
+              <EditLink
+                links={links}
+                allTags={tags}
+                onDataUpdated={handleDataUpdated}
+                onUnauthorized={handleUnauthorized}
+              />
+            }
+          />
+          <Route
+            path="/settings"
+            element={
+              <Settings
+                onUnauthorized={handleUnauthorized}
+                theme={theme}
+                onToggleTheme={handleToggleTheme}
+              />
+            }
+          />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+        <AppFooter />
+      </div>
     </HashRouter>
   );
 }

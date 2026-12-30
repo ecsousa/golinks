@@ -102,7 +102,7 @@ export default function LinkList({
   }
 
   return (
-    <div className="page-shell">
+    <>
       <header className="page-header">
         <div>
           <h1>Golinks</h1>
@@ -305,6 +305,6 @@ export default function LinkList({
           </div>
         </div>
       )}
-    </div>
+    </>
   );
 }

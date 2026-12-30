@@ -343,6 +343,15 @@ body {
   text-align: center;
 }
 
+.app-footer {
+  margin-top: 1.5rem;
+  text-align: center;
+}
+
+.app-footer .muted {
+  font-size: 0.82rem;
+}
+
 .modal-backdrop {
   position: fixed;
   inset: 0;

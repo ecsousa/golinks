@@ -248,7 +248,7 @@ export default function EditLink({
   }
 
   return (
-    <div className="page-shell">
+    <>
       <div className="card edit-card">
         <h1>{isExisting ? `Edit "${routeKeyword}"` : 'New Link'}</h1>
         {error && (
@@ -457,6 +457,6 @@ export default function EditLink({
           </div>
         </div>
       )}
-    </div>
+    </>
   );
 }
