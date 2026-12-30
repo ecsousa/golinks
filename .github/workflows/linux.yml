@@ -28,6 +28,18 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
+      - name: Set APP_VERSION
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "${EVENT_NAME}" = "release" ]; then
+            VERSION="${RELEASE_TAG#v}"
+          else
+            VERSION="$(git rev-parse --short=7 HEAD)"
+          fi
+          echo "APP_VERSION=${VERSION}" >> "${GITHUB_ENV}"
+
       - name: Set up Node.js
         uses: actions/setup-node@v7
         with:
@@ -40,7 +52,7 @@ jobs:
         run: |
           npm ci
           node --test
-          npm run build
+          VITE_APP_VERSION="${APP_VERSION}" npm run build
 
       - name: Upload frontend bundle
         uses: actions/upload-artifact@v7

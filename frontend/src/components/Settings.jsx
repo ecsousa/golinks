@@ -119,7 +119,7 @@ export default function Settings({ onUnauthorized, theme = 'light', onToggleThem
   }
 
   return (
-    <div className="page-shell">
+    <>
       <div className="card edit-card">
         <div className="settings-header">
           <h1>Settings</h1>
@@ -238,6 +238,6 @@ export default function Settings({ onUnauthorized, theme = 'light', onToggleThem
           </>
         )}
       </div>
-    </div>
+    </>
   );
 }
